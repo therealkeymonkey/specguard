@@ -1,0 +1,3 @@
+# Approved examples are the human-owned part of a spec: changes need the owner's review.
+# Enforced once branch protection has "Require review from Code Owners" turned on.
+**/specs/locked/ @therealkeymonkey
