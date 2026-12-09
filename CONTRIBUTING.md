@@ -5,7 +5,7 @@ Thanks for helping. specguard is an early prototype, so issues that question the
 ## Setup
 
 ```bash
-git clone <this repo> && cd specguard
+git clone https://github.com/therealkeymonkey/specguard && cd specguard
 pip install -e '.[dev]'
 pytest
 ```

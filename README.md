@@ -14,7 +14,9 @@ Status: prototype (0.1.0).
 ## Install
 
 ```bash
-pip install -e .            # from this folder; Python 3.11+, depends on Hypothesis
+pip install git+https://github.com/therealkeymonkey/specguard   # Python 3.11+
+# or, from a clone:
+pip install -e .
 pip install -e '.[dev]'     # + pytest, jsonschema for the test suite
 ```
 
