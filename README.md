@@ -195,8 +195,9 @@ python bench/run.py --check-references           # sanity-check the tasks
 pip install anthropic && ANTHROPIC_API_KEY=... python bench/run.py --runs 3 --rounds 4
 ```
 
-It hasn't been run against a real model yet. If you run it, please open an issue with the results
-table.
+Both scripts run code written by the model on your machine, so use a container or a throwaway VM.
+First results are in [bench/RESULTS.md](bench/RESULTS.md). If you run it, please open an issue with
+your results table.
 
 ## Roadmap
 
