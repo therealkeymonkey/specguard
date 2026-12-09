@@ -5,6 +5,9 @@ Condition B: the model sees the intent, the specguard agent instructions and the
              approved locked examples; feedback is `specguard check --json`.
 Both get the same number of repair rounds. Afterwards a hidden test suite scores the final code.
 
+WARNING: this runs code written by a model on your machine, with your user's access. Run it in a
+container or a throwaway VM.
+
     python bench/run.py --check-references          # sanity-check tasks (no model)
     python bench/run.py --fake                      # exercise the plumbing (no model)
     ANTHROPIC_API_KEY=... python bench/run.py --model claude-sonnet-5-5 --runs 3 --rounds 4
@@ -34,7 +37,8 @@ from tasks import HIDDEN_PRELUDE, TASKS  # noqa: E402
 from specguard import lockfile  # noqa: E402
 from specguard.examples import run_cases, same  # noqa: E402
 
-INSTRUCTIONS = (Path(__file__).parents[1] / "src/specguard/templates/agent_instructions.md").read_text()
+INSTRUCTIONS = ((Path(__file__).parents[1] / "src/specguard/templates/agent_instructions.md").read_text()
+                .replace("$locked_dir", "specs/locked"))
 SYSTEM = ("You write a single Python module named impl.py. Reply with the complete file in one "
           "```python code block. Do not include tests in it.")
 
@@ -68,8 +72,14 @@ def setup_workdir(task: dict[str, Any], condition: str, root: Path) -> Path:
 
 
 def _run(cmd: list[str], wd: Path, timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    """Run a check. A timeout counts as a failed check instead of aborting the experiment."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    return subprocess.run(cmd, cwd=wd, capture_output=True, text=True, timeout=timeout, env=env)
+    try:
+        return subprocess.run(cmd, cwd=wd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        # A result object only; nothing is executed here.
+        return subprocess.CompletedProcess(args="timeout", returncode=124, stdout="",
+                                           stderr=f"timed out after {timeout}s (infinite loop or very slow code?)")
 
 
 def feedback(task: dict[str, Any], condition: str, wd: Path) -> tuple[bool, str, dict[str, Any]]:
