@@ -77,7 +77,8 @@ def _run(cmd: list[str], wd: Path, timeout: int = 300) -> subprocess.CompletedPr
     try:
         return subprocess.run(cmd, cwd=wd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(cmd, returncode=124, stdout="",
+        # A result object only; nothing is executed here.
+        return subprocess.CompletedProcess(args="timeout", returncode=124, stdout="",
                                            stderr=f"timed out after {timeout}s (infinite loop or very slow code?)")
 
 
