@@ -5,11 +5,29 @@ build-backend = "hatchling.build"
 [project]
 name = "specguard"
 version = "0.1.0"
-description = "Contracts, locked examples and degenerate-implementation checks for AI-written Python code"
+description = "Guardrails for AI-written Python: contracts, human-locked examples and a weak-spec audit that coding agents can't quietly weaken"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = ["hypothesis>=6.100"]
+keywords = ["ai", "llm", "coding-agents", "design-by-contract", "property-based-testing",
+            "hypothesis", "testing", "specification", "claude-code", "pytest-plugin"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Framework :: Pytest",
+    "Framework :: Hypothesis",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/therealkeymonkey/specguard"
+Issues = "https://github.com/therealkeymonkey/specguard/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "jsonschema>=4"]

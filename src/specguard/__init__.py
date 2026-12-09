@@ -1,5 +1,8 @@
-"""specguard: contracts, locked examples and degenerate-implementation checks
-for AI-written Python code."""
+"""specguard: guardrails for AI-written Python.
+
+Contracts, human-locked examples and a degenerate-implementation audit that
+coding agents can't quietly weaken.
+"""
 
 from .contracts import (
     ContractViolation,
