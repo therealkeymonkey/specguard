@@ -34,7 +34,8 @@ from tasks import HIDDEN_PRELUDE, TASKS  # noqa: E402
 from specguard import lockfile  # noqa: E402
 from specguard.examples import run_cases, same  # noqa: E402
 
-INSTRUCTIONS = (Path(__file__).parents[1] / "src/specguard/templates/agent_instructions.md").read_text()
+INSTRUCTIONS = ((Path(__file__).parents[1] / "src/specguard/templates/agent_instructions.md").read_text()
+                .replace("$locked_dir", "specs/locked"))
 SYSTEM = ("You write a single Python module named impl.py. Reply with the complete file in one "
           "```python code block. Do not include tests in it.")
 
