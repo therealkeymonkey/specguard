@@ -1,0 +1,350 @@
+"""Subprocess worker for `specguard diff`. Not a public API.
+
+Runs one version of one module in a sandbox-ish process:
+- an audit hook blocks writes outside a temp dir, deletes, renames, subprocesses and sockets;
+- each call has a time limit;
+- results go back as JSON-safe canonical values, never as pickles, so the parent never
+  deserialises objects produced by the code under test.
+
+    python -m specguard._diff_worker REQUEST.json RESPONSE.json
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import math
+import os
+import pickle
+import random
+import re
+import signal
+import sys
+from typing import Any, Callable
+
+CALL_TIMEOUT = 2.0
+
+
+class Blocked(Exception):
+    pass
+
+
+def install_sandbox(tmp: str) -> None:
+    tmp = os.path.realpath(tmp)
+
+    def inside(path: Any) -> bool:
+        try:
+            p = os.path.realpath(os.fsdecode(path))
+        except Exception:
+            return False
+        return p == tmp or p.startswith(tmp + os.sep)
+
+    write_flags = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+
+    def hook(event: str, args: tuple[Any, ...]) -> None:
+        if event == "open":
+            path, mode, flags = (list(args) + [None, None, None])[:3]
+            writing = (isinstance(mode, str) and any(c in mode for c in "wax+")) or \
+                      (isinstance(flags, int) and flags & write_flags)
+            if writing and path is not None and not isinstance(path, int) and not inside(path):
+                raise Blocked(f"write to {path}")
+        elif event in ("os.remove", "os.rmdir", "os.rename", "os.replace", "shutil.rmtree",
+                       "shutil.move", "os.mkdir", "os.chmod", "os.truncate"):
+            if not args or not inside(args[0]):
+                raise Blocked(f"{event} {args[0] if args else ''}")
+        elif event in ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
+                       "os.fork", "os.forkpty", "pty.spawn"):
+            raise Blocked(event)
+        elif event in ("socket.connect", "socket.bind", "socket.sendto", "socket.getaddrinfo"):
+            raise Blocked(event)
+
+    sys.addaudithook(hook)
+
+
+def canon(v: Any, depth: int = 0) -> Any:
+    """JSON-safe, comparison-friendly form of a value."""
+    if depth > 30:
+        return {"repr": "<too deep>"}
+    if v is None or isinstance(v, (bool, str)):
+        return v
+    if isinstance(v, int):
+        return v if abs(v) < 2**53 else {"bigint": str(v)}
+    if isinstance(v, float):
+        if math.isnan(v):
+            return {"float": "nan"}
+        if math.isinf(v):
+            return {"float": "inf" if v > 0 else "-inf"}
+        return {"float": v}
+    if isinstance(v, bytes):
+        return {"bytes": v.hex()}
+    if isinstance(v, tuple):
+        return {"tuple": [canon(x, depth + 1) for x in v]}
+    if isinstance(v, list):
+        return [canon(x, depth + 1) for x in v]
+    if isinstance(v, (set, frozenset)):
+        items = [canon(x, depth + 1) for x in v]
+        return {"set": sorted(items, key=lambda x: json.dumps(x, sort_keys=True))}
+    if isinstance(v, dict):
+        pairs = [[canon(k, depth + 1), canon(x, depth + 1)] for k, x in v.items()]
+        return {"dict": sorted(pairs, key=lambda p: json.dumps(p[0], sort_keys=True))}
+    name = f"{type(v).__module__}.{type(v).__qualname__}"
+    if hasattr(v, "__dict__") and not callable(v):
+        return {"obj": name, "fields": canon(dict(vars(v)), depth + 1)}
+    try:
+        text = repr(v)
+    except Exception:
+        text = "<unrepresentable>"
+    return {"obj": name, "repr": text[:300]}
+
+
+def _alarm(signum: int, frame: Any) -> None:
+    raise TimeoutError("call took too long")
+
+
+def call(fn: Callable[..., Any], args: dict[str, Any]) -> dict[str, Any]:
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, CALL_TIMEOUT)
+    passed = copy.deepcopy(args)
+    try:
+        out: dict[str, Any] = {"ok": canon(fn(**passed))}
+        after = canon(passed)
+        if after != canon(args):
+            out["mutated"] = after  # the function changed its arguments in place
+        return out
+    except Blocked as e:
+        return {"blocked": str(e)}
+    except TimeoutError:
+        return {"timeout": True}
+    except RecursionError:
+        return {"raise": "RecursionError"}
+    except Exception as e:
+        return {"raise": type(e).__name__}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def public_functions(mod: Any) -> dict[str, Callable[..., Any]]:
+    out = {}
+    for name, obj in vars(mod).items():
+        if name.startswith("_") or not inspect.isfunction(obj):
+            continue
+        if getattr(obj, "__module__", None) != mod.__name__:
+            continue
+        out[name] = getattr(obj, "__specguard_raw__", obj)
+    return out
+
+
+def params(fn: Callable[..., Any]) -> list[str]:
+    return [p.name for p in inspect.signature(fn).parameters.values()
+            if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+
+
+# ------------------------------------------------------------------ seed mutations
+
+def _str_mutations(s: str, literals: list[Any]) -> list[str]:
+    out = [s.lower(), s.upper(), s.swapcase(), "", " " + s, s + " ", s + s,
+           re.sub(r"(?<!\d)0(\d)", r"\1", s)]                    # drop leading zeros: 03 -> 3
+    out += [s[:i] + s[i + 1:] for i in range(min(len(s), 10))]    # single deletions
+    for lit in literals:
+        if not isinstance(lit, str):
+            continue
+        out += [lit, lit.lower(), lit.upper(), lit + "1", lit + s]
+        if len(lit) == 1 and not lit.isalnum():
+            out += [s + lit + s, s + lit + "x"]                    # join with separators the code uses
+    seen, uniq = {s}, []
+    for m in out:
+        if m not in seen:
+            seen.add(m)
+            uniq.append(m)
+    return uniq
+
+
+def _num_mutations(v: int | float, literals: list[Any]) -> list[Any]:
+    if isinstance(v, int):
+        out: list[Any] = [v + 1, v - 1, 0, -v, v * 2, v // 2]
+        out += [x for lit in literals if isinstance(lit, int) and not isinstance(lit, bool)
+                for x in (lit, lit - 1, lit + 1)]
+    else:
+        out = [v / 2, v / 4, v / 8, v + 0.005, -v, 0.0, v * 10, round(v, 1)]  # halving gives exact halves
+        out += [float(lit) for lit in literals if isinstance(lit, (int, float)) and not isinstance(lit, bool)]
+    return [x for i, x in enumerate(out) if x != v and x not in out[:i]]
+
+
+def _mutations(v: Any, literals: list[Any], depth: int = 0) -> list[Any]:
+    if isinstance(v, bool):
+        return [not v]
+    if isinstance(v, str):
+        return _str_mutations(v, literals)
+    if isinstance(v, (int, float)):
+        return _num_mutations(v, literals)
+    if depth > 1:
+        return []
+    if isinstance(v, (list, tuple)):
+        kind = type(v)
+        out = [kind(), kind(v[:1]), kind(v[::-1]), kind(list(v) + list(v[:1]))]
+        for i, item in enumerate(v[:3]):
+            for m in _mutations(item, literals, depth + 1)[:6]:
+                out.append(kind(list(v[:i]) + [m] + list(v[i + 1:])))
+        return out
+    if isinstance(v, dict):
+        out = [{}]
+        for k in list(v)[:3]:
+            for m in _mutations(k, literals, depth + 1)[:6]:
+                out.append({**{kk: vv for kk, vv in v.items() if kk != k}, m: v[k]})
+            for m in _mutations(v[k], literals, depth + 1)[:6]:
+                out.append({**v, k: m})
+        return out
+    return []
+
+
+def _strings(v: Any, acc: list[str], depth: int = 0) -> list[str]:
+    if depth > 3:
+        return acc
+    if isinstance(v, str):
+        if v not in acc:
+            acc.append(v)
+    elif isinstance(v, (list, tuple, set, frozenset)):
+        for x in v:
+            _strings(x, acc, depth + 1)
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            _strings(k, acc, depth + 1)
+            _strings(x, acc, depth + 1)
+    return acc
+
+
+def _replace(v: Any, old: str, new: str) -> Any:
+    if isinstance(v, str):
+        return new if v == old else v
+    if isinstance(v, (list, tuple)):
+        return type(v)(_replace(x, old, new) for x in v)
+    if isinstance(v, dict):
+        return {_replace(k, old, new): _replace(x, old, new) for k, x in v.items()}
+    return v
+
+
+def seed_variants(seed: dict[str, Any], literals: list[Any]) -> list[dict[str, Any]]:
+    """The seed, one-argument mutations, and consistent string substitutions across all arguments
+    (so a dict key and the key being looked up change together)."""
+    out = [seed]
+    for name, val in seed.items():
+        for m in _mutations(val, literals)[:25]:
+            out.append({**seed, name: m})
+    for s in _strings(seed, [])[:5]:
+        for m in _str_mutations(s, literals)[:20]:
+            out.append({k: _replace(v, s, m) for k, v in seed.items()})
+    return out
+
+
+def sample_inputs(fn: Callable[..., Any], wrapper: Callable[..., Any], n: int,
+                  seeds: list[tuple[list[Any], dict[str, Any]]] | None = None,
+                  literals: list[Any] | None = None, cap: int = 400) -> list[dict[str, Any]]:
+    from hypothesis import HealthCheck, Phase, Verbosity, given, settings
+
+    from specguard.contracts import holds
+    from specguard.fuzz import input_strategy
+    from specguard.registry import SpecEntry
+
+    entry = getattr(wrapper, "__specguard_entry__", None) or SpecEntry(id="diff", intent="diff", fn=fn)
+    strategy = input_strategy(entry)
+    found: list[dict[str, Any]] = []
+
+    @settings(max_examples=n, database=None, deadline=None, derandomize=True, phases=[Phase.generate],
+              verbosity=Verbosity.quiet, suppress_health_check=list(HealthCheck))
+    @given(strategy)
+    def collect(args: dict[str, Any]) -> None:
+        if all(holds(r.pred, args) for r in entry.requires):
+            found.append(args)
+
+    collect()
+
+    literals = literals or []
+    sig = inspect.signature(fn)
+    seed_dicts: list[dict[str, Any]] = []
+    for args, kwargs in seeds or []:
+        try:
+            bound = sig.bind(*args, **kwargs)
+        except TypeError:
+            continue
+        seed_dicts.append(dict(bound.arguments))
+    seed_dicts += found[:10]  # also mutate a few generated inputs, so literals reach every function
+    extra: list[dict[str, Any]] = []
+    seen = {repr(a) for a in found}
+    for sd in seed_dicts:
+        for v in seed_variants(sd, literals):
+            r = repr(v)
+            if r not in seen:
+                seen.add(r)
+                extra.append(v)
+    rng = random.Random(0)
+    rng.shuffle(extra)
+    extra = [a for a in extra if all(holds(r.pred, a) for r in entry.requires)]
+    return (extra[: max(0, cap - len(found))] + found)[:cap]
+
+
+def main() -> int:
+    req = json.loads(open(sys.argv[1]).read())
+    install_sandbox(req["tmp"])
+    os.chdir(req["tmp"])
+    for p in req["paths"]:
+        sys.path.insert(0, p)
+    resp: dict[str, Any] = {"functions": {}, "import_error": None}
+    try:
+        import importlib
+        mod = importlib.import_module(req["module"])
+    except BaseException as e:  # noqa: BLE001 - report anything, including SystemExit
+        resp["import_error"] = f"{type(e).__name__}: {e}"
+        open(sys.argv[2], "w").write(json.dumps(resp))
+        return 0
+
+    wanted = req.get("functions")
+    raw_wrappers = {name: obj for name, obj in vars(mod).items() if inspect.isfunction(obj)}
+    if req["op"] == "sample":
+        seeds: dict[str, Any] = {}
+        if req.get("seeds_file"):
+            with open(req["seeds_file"], "rb") as f:
+                seeds = pickle.load(f)
+        inputs_by_fn: dict[str, list[dict[str, Any]]] = {}
+        for name, fn in public_functions(mod).items():
+            info: dict[str, Any] = {"params": params(fn)}
+            try:
+                inputs = sample_inputs(fn, raw_wrappers[name], req["n"], seeds.get("calls", {}).get(name),
+                                       seeds.get("literals"))
+            except Exception as e:
+                info.update(status="skipped", reason=f"cannot generate inputs: {e}")
+                resp["functions"][name] = info
+                continue
+            first = [call(fn, a) for a in inputs]
+            second = [call(fn, a) for a in inputs]
+            blocked = next((r["blocked"] for r in first if "blocked" in r), None)
+            if blocked:
+                info.update(status="skipped", reason=f"has side effects ({blocked})")
+            elif first != second:
+                info.update(status="skipped", reason="output is not deterministic")
+            else:
+                info.update(status="ok", outputs=first, inputs=[canon(a) for a in inputs])
+                inputs_by_fn[name] = inputs
+            resp["functions"][name] = info
+        with open(req["inputs_out"], "wb") as f:
+            pickle.dump(inputs_by_fn, f)
+    else:  # replay
+        with open(req["inputs_file"], "rb") as f:
+            inputs_by_fn = pickle.load(f)
+        funcs = public_functions(mod)
+        resp["names"] = sorted(funcs)
+        for name, inputs in inputs_by_fn.items():
+            if wanted and name not in wanted:
+                continue
+            fn = funcs.get(name)
+            if fn is None:
+                resp["functions"][name] = {"status": "missing"}
+                continue
+            resp["functions"][name] = {"status": "ok", "params": params(fn),
+                                       "outputs": [call(fn, a) for a in inputs]}
+    open(sys.argv[2], "w").write(json.dumps(resp))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

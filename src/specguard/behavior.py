@@ -1,0 +1,356 @@
+"""`specguard diff`: catch behaviour changes nobody asked for.
+
+For every Python file changed since a git base (default HEAD), run the base version and the
+current version of each public function on the same generated inputs and report where they
+differ. No specs are needed. Inputs come from type hints (or the function's @spec strategies,
+if it has one); functions without enough type information are skipped and listed.
+
+Intended changes are accepted explicitly, so a human sees them in review:
+
+    specguard diff --accept app.pricing.total --reason "invoices now round half-up"
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import os
+import pickle
+import subprocess
+import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .report import ERROR, WARN, Finding, Report
+from .seeds import module_literals, test_call_seeds
+
+ACCEPT_FILE = ".specguard/accepted.json"
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _git(root: Path, *args: str, binary: bool = False) -> Any:
+    r = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=60)
+    if r.returncode != 0:
+        raise GitError(r.stderr.decode(errors="replace").strip() or f"git {' '.join(args)} failed")
+    return r.stdout if binary else r.stdout.decode()
+
+
+def resolve(root: Path, base: str) -> str:
+    return _git(root, "rev-parse", "--verify", f"{base}^{{commit}}").strip()
+
+
+def is_test_file(path: str) -> bool:
+    parts = Path(path).parts
+    name = parts[-1]
+    return (name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+            or any(p in ("tests", "test") for p in parts[:-1]))
+
+
+def changed_modules(root: Path, base: str) -> list[str]:
+    """Paths of .py files (not tests) that exist in base and now, and differ."""
+    out = _git(root, "diff", "--name-only", "--diff-filter=M", base, "--", "*.py")
+    return [p for p in out.splitlines() if p and not is_test_file(p) and (root / p).exists()]
+
+
+def module_name(rel: str) -> tuple[str, str]:
+    """('app.pricing', 'src') for src/app/pricing.py; second item is the import root under the tree."""
+    parts = list(Path(rel).with_suffix("").parts)
+    prefix = ""
+    if parts and parts[0] == "src":
+        prefix, parts = "src", parts[1:]
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts), prefix
+
+
+def extract_tree(root: Path, base: str, dest: Path) -> None:
+    data = _git(root, "archive", "--format=tar", base, binary=True)
+    tar_path = dest.parent / "base.tar"
+    tar_path.write_bytes(data)
+    with tarfile.open(tar_path) as tar:
+        tar.extractall(dest, filter="data")
+    tar_path.unlink()
+
+
+def _worker(req: dict[str, Any], tmp: Path, timeout: int) -> dict[str, Any]:
+    req_path, resp_path = tmp / f"req-{req['op']}.json", tmp / f"resp-{req['op']}.json"
+    req_path.write_text(json.dumps(req))
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "GITHUB_TOKEN", "ANTHROPIC_"))}
+    env.update(HOME=str(tmp), TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE="1", SPECGUARD_RUNTIME="0")
+    try:
+        r = subprocess.run([sys.executable, "-m", "specguard._diff_worker", str(req_path), str(resp_path)],
+                           cwd=tmp, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired:
+        return {"functions": {}, "import_error": f"timed out after {timeout}s"}
+    if not resp_path.exists():
+        tail = (r.stderr or r.stdout).strip().splitlines()[-3:]
+        return {"functions": {}, "import_error": "worker crashed: " + " | ".join(tail)}
+    return json.loads(resp_path.read_text())
+
+
+def _num(c: Any) -> float | str | None:
+    if isinstance(c, bool):
+        return None
+    if isinstance(c, int):
+        return float(c)
+    if isinstance(c, dict) and set(c) == {"float"}:
+        return c["float"]
+    return None
+
+
+def same(a: Any, b: Any) -> bool:
+    """Compare canonical values, allowing float rounding and treating 0 and 0.0 as equal."""
+    x, y = _num(a), _num(b)
+    if x is not None and y is not None:
+        if isinstance(x, str) or isinstance(y, str):
+            return x == y
+        return math.isclose(x, y, rel_tol=1e-9, abs_tol=1e-12)
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
+
+
+def show(c: Any) -> Any:
+    """Readable form of a canonical value for reports."""
+    if isinstance(c, list):
+        return [show(x) for x in c]
+    if isinstance(c, dict):
+        if "float" in c:
+            return c["float"] if not isinstance(c["float"], str) else c["float"]
+        if "tuple" in c:
+            return [show(x) for x in c["tuple"]]
+        if "set" in c:
+            return [show(x) for x in c["set"]]
+        if "dict" in c:
+            return {json.dumps(show(k)) if not isinstance(show(k), str) else show(k): show(v)
+                    for k, v in c["dict"]}
+        if "bigint" in c:
+            return c["bigint"]
+        if "bytes" in c:
+            return f"bytes:{c['bytes']}"
+        if "repr" in c:
+            return c["repr"]
+        if "fields" in c:
+            return {"<obj>": c["obj"], **(show(c["fields"]) or {})}
+    return c
+
+
+def _outcome(r: dict[str, Any]) -> Any:
+    if "ok" in r:
+        if "mutated" in r:
+            return {"returns": show(r["ok"]), "arguments_after_call": show(r["mutated"])}
+        return show(r["ok"])
+    if "raise" in r:
+        return f"raises {r['raise']}"
+    if "timeout" in r:
+        return "timed out"
+    return f"blocked: {r.get('blocked')}"
+
+
+def _same_outcome(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if "ok" in a and "ok" in b:
+        return same(a["ok"], b["ok"]) and same(a.get("mutated"), b.get("mutated"))
+    return a == b
+
+
+def _top_level_names(src: str) -> set[str]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return set()
+    return {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def _function_defs(src: str) -> dict[str, ast.AST]:
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return {}
+    return {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+def _calls(node: ast.AST) -> set[str]:
+    return {c.func.id for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+
+
+def _call_text(inputs: Any) -> str:
+    args = show(inputs)
+    if isinstance(args, dict):
+        return "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")"
+    return repr(args)
+
+
+def _diverse(idx: list[int], inputs: list[Any]) -> list[int]:
+    """Pick differing examples that look unlike each other (different shapes of input)."""
+    picked: list[int] = []
+    shapes: set[str] = set()
+    for k in idx:
+        shape = "".join("a" if c.isalpha() else "9" if c.isdigit() else c for c in json.dumps(inputs[k]))[:60]
+        if shape not in shapes:
+            shapes.add(shape)
+            picked.append(k)
+        if len(picked) == 3:
+            break
+    return picked or idx[:3]
+
+
+# ------------------------------------------------------------------ accepted changes
+
+def load_accepted(root: Path, base_sha: str) -> dict[str, str]:
+    path = root / ACCEPT_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError:
+        return {}
+    return data.get("accepted", {}) if data.get("base") == base_sha else {}
+
+
+def accept(root: Path, base_sha: str, name: str, reason: str) -> Path:
+    path = root / ACCEPT_FILE
+    data = {"base": base_sha, "accepted": load_accepted(root, base_sha)}
+    data["accepted"][name] = reason
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
+
+
+# ------------------------------------------------------------------ main entry
+
+@dataclass
+class DiffResult:
+    report: Report = field(default_factory=Report)
+    compared: list[str] = field(default_factory=list)
+    skipped: dict[str, str] = field(default_factory=dict)
+
+
+def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | None = None,
+         timeout: int = 300) -> DiffResult:
+    res = DiffResult()
+    res.report.label = "functions compared"
+    try:
+        base_sha = resolve(root, base)
+    except GitError as e:
+        res.report.findings.append(Finding(WARN, "<diff>", "setup",
+                                           f"behaviour diff skipped: no git base {base!r} ({e.args[0].splitlines()[-1]})"))
+        return res
+    try:
+        files = changed_modules(root, base_sha)
+    except GitError as e:
+        res.report.findings.append(Finding(ERROR, "<diff>", "setup", f"git: {e}"))
+        return res
+    if paths:
+        wanted = {str(Path(p)) for p in paths}
+        files = [f for f in files if f in wanted]
+    accepted = load_accepted(root, base_sha)
+    if not files:
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="specguard-diff-") as t:
+        tmp = Path(t)
+        base_tree = tmp / "base"
+        base_tree.mkdir()
+        extract_tree(root, base_sha, base_tree)
+        for rel in files:
+            mod, prefix = module_name(rel)
+            work = tmp / mod.replace(".", "_")
+            work.mkdir()
+            cur_paths = [str(root / prefix) if prefix else str(root)]
+            base_paths = [str(base_tree / prefix) if prefix else str(base_tree)]
+            cur_src = (root / rel).read_text(errors="ignore")
+            try:
+                base_src = _git(root, "show", f"{base_sha}:{rel}")
+            except GitError:
+                base_src = ""
+            seeds = {"literals": module_literals(base_src, cur_src),
+                     "calls": test_call_seeds(root, _top_level_names(cur_src))}
+            (work / "seeds.pkl").write_bytes(pickle.dumps(seeds))
+            sample = _worker({"op": "sample", "module": mod, "paths": cur_paths, "tmp": str(work), "n": n,
+                              "inputs_out": str(work / "inputs.pkl"), "seeds_file": str(work / "seeds.pkl")},
+                             work, timeout)
+            if sample.get("import_error"):
+                res.report.findings.append(Finding(ERROR, mod, "setup",
+                                                   f"could not import current version: {sample['import_error']}"))
+                continue
+            replay = _worker({"op": "replay", "module": mod, "paths": base_paths, "tmp": str(work),
+                              "inputs_file": str(work / "inputs.pkl")}, work, timeout)
+            if replay.get("import_error"):
+                res.report.findings.append(Finding(WARN, mod, "setup",
+                                                   f"could not import base version: {replay['import_error']}"))
+                continue
+            old_defs, new_defs = _function_defs(base_src), _function_defs(cur_src)
+            accepted_here = {q.rsplit(".", 1)[1] for q in accepted if q.rsplit(".", 1)[0] == mod}
+
+            def changed_only_via(fname: str) -> list[str]:
+                """Accepted functions this one calls, if its own code is unchanged."""
+                o, nw = old_defs.get(fname), new_defs.get(fname)
+                if o is None or nw is None or ast.dump(o) != ast.dump(nw):
+                    return []
+                return sorted(_calls(nw) & accepted_here)
+
+            for gone in sorted(set(replay.get("names", [])) - set(sample["functions"])):
+                res.report.findings.append(Finding(
+                    WARN, f"{mod}.{gone}", "regression", "public function was removed; callers may break"))
+            for name, cur in sample["functions"].items():
+                qual = f"{mod}.{name}"
+                if cur["status"] != "ok":
+                    res.skipped[qual] = cur.get("reason", "skipped")
+                    continue
+                old = replay["functions"].get(name, {"status": "missing"})
+                if old["status"] == "missing":
+                    continue  # new function: nothing to regress
+                if old["params"] != cur["params"]:
+                    res.report.findings.append(Finding(
+                        WARN, qual, "regression",
+                        f"signature changed from ({', '.join(old['params'])}) to ({', '.join(cur['params'])}); "
+                        "callers may break"))
+                    continue
+                res.compared.append(qual)
+                diffs = [i for i, (a, b) in enumerate(zip(old["outputs"], cur["outputs"]))
+                         if not _same_outcome(a, b)]
+                if not diffs:
+                    continue
+                diffs.sort(key=lambda k: len(json.dumps(cur["inputs"][k])))  # simplest examples first
+                i = diffs[0]
+                only_mutation = all("mutated" in cur["outputs"][k] and "mutated" not in old["outputs"][k]
+                                    and same(cur["outputs"][k].get("ok"), old["outputs"][k].get("ok"))
+                                    for k in diffs)
+                what = ("now modifies its arguments in place" if only_mutation else "behaviour changed")
+                more = "; ".join(f"{name}{_call_text(cur['inputs'][k])}: {_outcome(old['outputs'][k])!r} -> "
+                                 f"{_outcome(cur['outputs'][k])!r}" for k in _diverse(diffs, cur["inputs"])[1:3])
+                via = changed_only_via(name)
+                if qual in accepted:
+                    f = Finding(WARN, qual, "regression",
+                                f"{what} on {len(diffs)}/{len(cur['outputs'])} inputs (accepted: {accepted[qual]})",
+                                hint=f"other examples: {more}" if more else None)
+                elif via:
+                    f = Finding(WARN, qual, "regression",
+                                f"{what} on {len(diffs)}/{len(cur['outputs'])} inputs; its code is unchanged and it "
+                                f"calls {', '.join(via)}, whose change was accepted",
+                                hint=f"check these knock-on changes are wanted. Other examples: {more}" if more
+                                else "check these knock-on changes are wanted")
+                else:
+                    f = Finding(ERROR, qual, "regression",
+                                f"{what} on {len(diffs)}/{len(cur['outputs'])} generated inputs",
+                                hint=(("other examples: " + more + ". ") if more else "")
+                                + (f"If every one of these changes is intended, run `specguard diff --accept {qual} "
+                                   f"--reason \"...\"` so a reviewer sees it; otherwise restore the old behaviour "
+                                   f"for these inputs"))
+                f.with_values(input=show(cur["inputs"][i]), expected=_outcome(old["outputs"][i]),
+                              got=_outcome(cur["outputs"][i]))
+                res.report.findings.append(f)
+    res.report.specs_checked = len(res.compared)
+    res.report.label = "functions compared"
+    return res

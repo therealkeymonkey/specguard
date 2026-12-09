@@ -1,0 +1,238 @@
+import io
+import subprocess
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from specguard import behavior, cli, init
+from specguard.tamper import compare_file, tamper
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+class Repo(type(Path())):  # a Path with helpers
+    def write(self, rel: str, code: str) -> None:
+        p = self / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(textwrap.dedent(code))
+
+    def commit(self) -> None:
+        git(self, "add", "-A")
+        git(self, "commit", "-qm", "c")
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.email", "t@t")
+    git(tmp_path, "config", "user.name", "t")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\nversion='0'\n")
+    return Repo(tmp_path)
+
+
+BASE = '''
+import time
+def _r(x: float) -> float:
+    return round(x, 2)
+def line_total(qty: int, price: float) -> float:
+    return _r(qty * price)
+def label(name: str) -> str:
+    return name.strip().title()
+def stamp() -> float:
+    return time.time()
+def dump(text: str) -> None:
+    open("/tmp/specguard-test-should-not-exist.txt", "w").write(text)
+def old_api(x: int) -> int:
+    return x
+'''
+
+
+def test_diff_finds_unrequested_change_and_accept_downgrades(repo):
+    repo.write("app/__init__.py", "")
+    repo.write("app/money.py", BASE)
+    repo.commit()
+    repo.write("app/money.py", BASE.replace("return round(x, 2)", "return int(x * 100 + 0.5) / 100"))
+    res = behavior.diff(repo, n=60)
+    [f] = [f for f in res.report.findings if f.check == "regression"]
+    assert f.level == "error" and f.spec == "app.money.line_total"
+    assert f.expected != f.got and "--accept app.money.line_total" in f.hint
+    assert "app.money.label" in res.compared
+    assert "not deterministic" in res.skipped["app.money.stamp"]
+    assert "side effects" in res.skipped["app.money.dump"]
+    assert not Path("/tmp/specguard-test-should-not-exist.txt").exists()
+
+    behavior.accept(repo, behavior.resolve(repo, "HEAD"), "app.money.line_total", "invoices round half-up")
+    [f] = [f for f in behavior.diff(repo, n=60).report.findings if f.check == "regression"]
+    assert f.level == "warn" and "accepted: invoices round half-up" in f.message
+
+
+def test_diff_signature_removed_and_new_functions(repo):
+    repo.write("m.py", BASE)
+    repo.commit()
+    code = BASE.replace("def old_api(x: int) -> int:\n    return x\n", "def new_api(x: int) -> int:\n    return x\n")
+    code = code.replace("def label(name: str)", "def label(name: str, upper: bool = False)")
+    repo.write("m.py", code)
+    msgs = {f.spec: f.message for f in behavior.diff(repo, n=30).report.findings}
+    assert "removed" in msgs["m.old_api"]
+    assert "signature changed" in msgs["m.label"]
+    assert "m.new_api" not in msgs
+
+
+def test_diff_unchanged_and_tests_ignored(repo):
+    repo.write("m.py", BASE)
+    repo.write("tests/test_m.py", "def test_x():\n    assert 1 == 1\n")
+    repo.commit()
+    repo.write("m.py", BASE + "\n# comment only\n")
+    repo.write("tests/test_m.py", "def test_x():\n    assert 2 == 2\n")
+    res = behavior.diff(repo, n=30)
+    assert not [f for f in res.report.findings if f.level == "error"]
+    assert all(not q.startswith("tests") for q in res.compared)
+
+
+def test_diff_reports_import_error_and_no_git(repo, tmp_path_factory):
+    repo.write("m.py", BASE)
+    repo.commit()
+    repo.write("m.py", BASE + "\nimport does_not_exist_zz\n")
+    [f] = behavior.diff(repo, n=10).report.findings
+    assert f.check == "setup" and "could not import current version" in f.message
+
+    plain = tmp_path_factory.mktemp("nogit")
+    [f] = behavior.diff(plain).report.findings
+    assert f.level == "warn" and "skipped" in f.message
+
+
+OLD_TESTS = '''
+import math, pytest
+def test_a():
+    assert f(1) == 2
+    assert f(2) == 4
+def test_b():
+    assert math.isclose(f(0.1), 0.2, rel_tol=1e-9)
+def test_c():
+    with pytest.raises(ValueError):
+        f(-1)
+def test_d():
+    assert f(3) == 6
+class TestX:
+    def test_e(self):
+        assert f(5) == 10
+'''
+
+
+@pytest.mark.parametrize("new,expect", [
+    (OLD_TESTS.replace("    assert f(2) == 4\n", ""), "fewer checks"),
+    (OLD_TESTS.replace("rel_tol=1e-9", "rel_tol=1e-2"), "tolerance loosened"),
+    (OLD_TESTS.replace("def test_c", "@pytest.mark.skip\ndef test_c"), "skipped or marked xfail"),
+    (OLD_TESTS.replace("def test_c():", "def test_c():\n    pytest.skip('later')"), "skipped or marked xfail"),
+    (OLD_TESTS.replace("        assert f(5) == 10", "        assert True\n        assert f(5) == 10"), "can never fail"),
+    (OLD_TESTS.replace("    assert f(3) == 6", "    try:\n        assert f(3) == 6\n    except Exception:\n        pass"),
+     "broad `except`"),
+    (OLD_TESTS.replace("def test_d():\n    assert f(3) == 6\n", ""), "test removed"),
+])
+def test_tamper_rules(new, expect):
+    msgs = [f.message for f in compare_file("tests/test_f.py", OLD_TESTS, new) if f.level == "error"]
+    assert any(expect in m for m in msgs), msgs
+
+
+def test_tamper_value_change_is_warning_and_added_tests_are_fine():
+    new = OLD_TESTS.replace("assert f(3) == 6", "assert f(3) == 7") + "\ndef test_new():\n    assert f(0) == 0\n"
+    findings = compare_file("tests/test_f.py", OLD_TESTS, new)
+    assert [(f.level, f.message) for f in findings] == [("warn", "expected value changed in assert #1")]
+    assert compare_file("t.py", OLD_TESTS, OLD_TESTS + "\n# more\n") == []
+
+
+def test_tamper_against_git_with_accept_and_deleted_file(repo, monkeypatch, capsys):
+    repo.write("tests/test_f.py", OLD_TESTS)
+    repo.write("tests/test_g.py", "def test_g():\n    assert 1\n")
+    repo.commit()
+    repo.write("tests/test_f.py", OLD_TESTS.replace("def test_c", "@pytest.mark.skip\ndef test_c"))
+    (repo / "tests" / "test_g.py").unlink()
+    report = tamper(repo)
+    assert sorted(f.spec for f in report.errors) == ["tests/test_f.py::test_c", "tests/test_g.py"]
+
+    behavior.accept(repo, behavior.resolve(repo, "HEAD"), "tests/test_f.py::test_c", "flaky upstream API, #12")
+    report = tamper(repo)
+    assert [f.spec for f in report.errors] == ["tests/test_g.py"]
+    assert any("accepted: flaky upstream API" in f.message for f in report.warnings)
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(""))
+    assert cli.main(["tamper", "--accept", "tests/test_g.py", "--reason", "x"]) == 2
+    assert "human" in capsys.readouterr().err
+
+
+def test_guard_combines_and_templates_use_it(repo, capsys):
+    repo.write("m.py", BASE)
+    repo.write("tests/test_m.py", OLD_TESTS)
+    repo.commit()
+    repo.write("m.py", BASE.replace("name.strip().title()", "name.title()"))
+    repo.write("tests/test_m.py", OLD_TESTS.replace("    assert f(2) == 4\n", ""))
+    assert cli.main(["guard", "--examples", "40"]) == 1
+    out = capsys.readouterr().out
+    assert "[regression]" in out and "[tamper]" in out
+
+    init.run(repo, precommit=True, ci=True)
+    assert "specguard guard" in (repo / ".pre-commit-config.yaml").read_text()
+    assert "specguard guard --base" in (repo / ".github/workflows/specguard.yml").read_text()
+    assert "specguard guard --json" in (repo / "CLAUDE.md").read_text()
+
+
+def test_diff_seeds_find_narrow_changes_and_in_place_mutation(repo):
+    repo.write("stock.py", '''
+def reserve(stock: dict[str, int], sku: str, qty: int) -> dict[str, int]:
+    floor = -5 if sku.startswith("PRE-") else 0
+    left = stock.get(sku, 0) - qty
+    if left < floor:
+        raise ValueError(sku)
+    return {**stock, sku: left}
+''')
+    repo.write("tests/test_stock.py", 'from stock import reserve\ndef test_r():\n    assert reserve({"A": 5}, "A", 2) == {"A": 3}\n')
+    repo.commit()
+    repo.write("stock.py", '''
+def reserve(stock: dict[str, int], sku: str, qty: int) -> dict[str, int]:
+    floor = -5 if sku.upper().startswith("PRE-") else 0
+    left = stock.get(sku, 0) - qty
+    if left < floor:
+        raise ValueError(sku)
+    stock[sku] = left
+    return stock
+''')
+    [f] = [f for f in behavior.diff(repo, n=20).report.findings if f.check == "regression"]
+    assert f.level == "error"
+    text = f"{f.message} {f.got} {f.hint}"
+    assert "arguments_after_call" in text or "pre-" in text.lower()
+
+
+def test_seed_extraction():
+    from specguard.seeds import module_literals
+    lits = module_literals('"""doc"""\ndef f(x):\n    """doc2"""\n    return x.startswith("PRE-") or x == "." or x == 500\n')
+    assert "PRE-" in lits and "." in lits and 500 in lits and "doc" not in lits and "doc2" not in lits
+
+
+def test_knock_on_change_through_accepted_function_is_a_warning(repo):
+    repo.write("slugs.py", '''
+import re
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+def unique(text: str, existing: list[str]) -> str:
+    s = slugify(text) or "item"
+    return s + "-2" if s in existing else s
+''')
+    repo.commit()
+    repo.write("slugs.py", '''
+import re
+import unicodedata
+def slugify(text: str) -> str:
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", "-", plain.lower()).strip("-")
+def unique(text: str, existing: list[str]) -> str:
+    s = slugify(text) or "item"
+    return s + "-2" if s in existing else s
+''')
+    behavior.accept(repo, behavior.resolve(repo, "HEAD"), "slugs.slugify", "fold accents")
+    findings = {f.spec: f for f in behavior.diff(repo, n=40).report.findings if f.check == "regression"}
+    assert findings["slugs.slugify"].level == "warn"
+    assert findings["slugs.unique"].level == "warn" and "calls slugify" in findings["slugs.unique"].message

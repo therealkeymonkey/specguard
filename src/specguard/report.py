@@ -10,7 +10,8 @@ from typing import Any
 ERROR = "error"
 WARN = "warn"
 
-CHECK_KINDS = ("ensures", "prop", "exception", "flaky", "example", "lock", "degenerate", "setup")
+CHECK_KINDS = ("ensures", "prop", "exception", "flaky", "example", "lock", "degenerate", "setup",
+               "regression", "tamper")
 
 
 @dataclass
@@ -56,6 +57,7 @@ class Finding:
 class Report:
     findings: list[Finding] = field(default_factory=list)
     specs_checked: int = 0
+    label: str = "specs"  # what specs_checked counts, for the text summary
 
     @property
     def errors(self) -> list[Finding]:
@@ -99,7 +101,7 @@ class Report:
             if f.location:
                 lines.append(f"      at {f.location}")
         status = "ok" if self.ok else "FAILED"
-        lines.append(f"specguard: {status} - {self.specs_checked} specs, "
+        lines.append(f"specguard: {status} - {self.specs_checked} {self.label}, "
                      f"{len(self.errors)} errors, {len(self.warnings)} warnings")
         return "\n".join(lines)
 

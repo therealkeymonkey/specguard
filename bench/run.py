@@ -32,7 +32,17 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
-from tasks import HIDDEN_PRELUDE, TASKS  # noqa: E402
+import importlib  # noqa: E402
+
+TASKSETS = {"basic": "tasks", "hard": "tasks_hard"}
+
+
+def load_taskset(name: str) -> tuple[list[dict[str, Any]], str]:
+    mod = importlib.import_module(TASKSETS[name])
+    return mod.TASKS, mod.HIDDEN_PRELUDE
+
+
+TASKS, HIDDEN_PRELUDE = load_taskset("basic")
 
 from specguard import lockfile  # noqa: E402
 from specguard.examples import run_cases, same  # noqa: E402
@@ -100,7 +110,8 @@ def feedback(task: dict[str, Any], condition: str, wd: Path) -> tuple[bool, str,
 
 
 def hidden_score(task: dict[str, Any], wd: Path) -> tuple[int, int]:
-    (wd / "hidden_test.py").write_text(HIDDEN_PRELUDE + textwrap.dedent(task["hidden"]))
+    prelude = task.get("_prelude", HIDDEN_PRELUDE)
+    (wd / "hidden_test.py").write_text(prelude + textwrap.dedent(task["hidden"]))
     _run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--no-specguard",
           "hidden_test.py", "--junitxml=hidden.xml"], wd)
     try:
@@ -239,10 +250,10 @@ def summarise(results: list[Result]) -> str:
     return "\n".join(rows)
 
 
-def check_references() -> int:
+def check_references(tasks: list[dict[str, Any]]) -> int:
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for task in TASKS:
+        for task in tasks:
             wd = Path(tmp) / task["id"]
             wd.mkdir()
             (wd / "impl.py").write_text(task["reference"])
@@ -265,14 +276,18 @@ def main() -> int:
     ap.add_argument("--conditions", nargs="*", default=["A", "B"])
     ap.add_argument("--fake", action="store_true", help="no model: return reference solutions")
     ap.add_argument("--check-references", action="store_true")
+    ap.add_argument("--taskset", choices=sorted(TASKSETS), default="basic")
     ap.add_argument("--out", default=str(Path(__file__).parent / "results"))
     args = ap.parse_args()
 
+    all_tasks, prelude = load_taskset(args.taskset)
+    for t in all_tasks:
+        t["_prelude"] = prelude
     if args.check_references:
-        return check_references()
+        return check_references(all_tasks)
 
     client = FakeClient() if args.fake else AnthropicClient(args.model)
-    tasks = [t for t in TASKS if not args.tasks or t["id"] in args.tasks]
+    tasks = [t for t in all_tasks if not args.tasks or t["id"] in args.tasks]
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     results: list[Result] = []
