@@ -5,4 +5,4 @@
         entry: specguard check
         language: system
         pass_filenames: false
-        types: [python]
+        always_run: true  # also catches edits to specs/locked/*.json, not just .py files

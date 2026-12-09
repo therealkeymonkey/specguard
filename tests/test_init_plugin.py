@@ -58,6 +58,17 @@ def test_init_adds_dependency_once(tmp_path, before):
     assert "specguard" in data["tool"]
 
 
+def test_precommit_hook_runs_on_every_commit(tmp_path):
+    init.run(tmp_path, precommit=True)
+    cfg = (tmp_path / ".pre-commit-config.yaml").read_text()
+    assert "always_run: true" in cfg and "types:" not in cfg
+
+
+def test_rules_forbid_forging_approval(tmp_path):
+    init.run(tmp_path)
+    assert "never write `approved_by`" in (tmp_path / "AGENTS.md").read_text()
+
+
 def test_init_without_project_table_explains(tmp_path):
     out = init.run(tmp_path)
     assert any("no [project] table" in line for line in out)

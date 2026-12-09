@@ -80,7 +80,7 @@ def s(xs: list[int]) -> list[int]:
     return sorted(xs)
 ''')
     project.write_cases("S-1", [{"args": [[2, 1]], "expected": [1, 2]}])
-    assert cli.main(["check"]) == 3
+    assert cli.main(["check"]) == 0  # warnings alone don't fail
     assert cli.main(["check", "--strict"]) == 1
     assert "stand-in 'identity'" in capsys.readouterr().out
 

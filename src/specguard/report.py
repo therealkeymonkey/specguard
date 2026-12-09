@@ -70,11 +70,8 @@ class Report:
         return not self.errors
 
     def exit_code(self, strict: bool = False) -> int:
-        if self.errors or (strict and self.warnings):
-            return 1
-        if self.warnings:
-            return 3
-        return 0
+        """0 = no errors (warnings don't fail unless strict), 1 = failed."""
+        return 1 if self.errors or (strict and self.warnings) else 0
 
     def to_dict(self) -> dict[str, Any]:
         return {

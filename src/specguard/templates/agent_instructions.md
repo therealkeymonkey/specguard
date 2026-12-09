@@ -33,7 +33,9 @@ This project uses `specguard` to check AI-written code. Follow these rules:
   That error is expected, and you can't fix it yourself.
   If an approved case looks wrong, stop and explain why. Don't change the case, and don't change
   the code to work around it.
-- Never run `specguard lock` yourself.
+- Never run `specguard lock` yourself, and never write `approved_by`, `approved_at` or `sha256`
+  in a locked file or compute its hash by any other means, even to "simulate" approval for a test.
+  Approval only counts when a person gives it.
 
 Example:
 

@@ -84,7 +84,8 @@ def feedback(task: dict[str, Any], condition: str, wd: Path) -> tuple[bool, str,
     except json.JSONDecodeError:
         return False, (r.stdout + r.stderr)[-4000:], {"crash": True}
     degenerate = sum(1 for f in rep["findings"] if f["check"] == "degenerate")
-    return r.returncode == 0, r.stdout, {"degenerate": degenerate, "errors": rep["errors"],
+    # B counts warnings as unfinished too: the rules tell the model to fix weak properties
+    return rep["errors"] == 0 and rep["warnings"] == 0, r.stdout, {"degenerate": degenerate, "errors": rep["errors"],
                                          "warnings": rep["warnings"]}
 
 

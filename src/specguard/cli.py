@@ -171,7 +171,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--spec", action="append", help="only check this spec id (repeatable)")
     c.add_argument("--json", action="store_true", help="compact JSON report for tools and models")
     c.add_argument("--no-audit", action="store_true", help="skip the degenerate-implementation audit")
-    c.add_argument("--strict", action="store_true", help="treat warnings as failures")
+    c.add_argument("--strict", action="store_true", help="exit 1 on warnings too (default: only errors fail)")
     c.add_argument("--max-examples", type=int, help="inputs to try per spec")
     c.set_defaults(func=cmd_check)
 
