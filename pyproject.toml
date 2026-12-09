@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "specguard"
+version = "0.1.0"
+description = "Contracts, locked examples and degenerate-implementation checks for AI-written Python code"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = ["hypothesis>=6.100"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "jsonschema>=4"]
+
+[project.scripts]
+specguard = "specguard.cli:main"
+
+[project.entry-points.pytest11]
+specguard = "specguard.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/specguard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

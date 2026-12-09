@@ -1,0 +1,8 @@
+  - repo: local
+    hooks:
+      - id: specguard
+        name: specguard check
+        entry: specguard check
+        language: system
+        pass_filenames: false
+        types: [python]

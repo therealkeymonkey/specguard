@@ -1,0 +1,54 @@
+{
+  "spec": "PRICE-001",
+  "cases": [
+    {
+      "args": [
+        10,
+        2.5
+      ],
+      "expected": 25.0
+    },
+    {
+      "args": [
+        100,
+        2.0
+      ],
+      "expected": 200.0,
+      "note": "no discount at exactly 100"
+    },
+    {
+      "args": [
+        101,
+        2.0
+      ],
+      "expected": 181.8,
+      "note": "10% off just over 100"
+    },
+    {
+      "args": [
+        500,
+        1.0
+      ],
+      "expected": 450.0,
+      "note": "still 10% at exactly 500"
+    },
+    {
+      "args": [
+        501,
+        1.0
+      ],
+      "expected": 425.85,
+      "note": "15% off just over 500"
+    },
+    {
+      "args": [
+        0,
+        9.99
+      ],
+      "expected": 0.0
+    }
+  ],
+  "approved_by": "demo data (approve your own)",
+  "approved_at": "2026-12-09T19:38:34+00:00",
+  "sha256": "2763eb4728c4b29a52352b6c7bfd2a40c1c8b7ba4540e42d455f36fa14b40a5f"
+}

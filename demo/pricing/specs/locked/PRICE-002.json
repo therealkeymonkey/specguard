@@ -1,0 +1,54 @@
+{
+  "spec": "PRICE-002",
+  "cases": [
+    {
+      "args": [
+        100,
+        3
+      ],
+      "expected": [
+        34,
+        33,
+        33
+      ]
+    },
+    {
+      "args": [
+        5,
+        5
+      ],
+      "expected": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    {
+      "args": [
+        2,
+        4
+      ],
+      "expected": [
+        1,
+        1,
+        0,
+        0
+      ]
+    },
+    {
+      "args": [
+        0,
+        2
+      ],
+      "expected": [
+        0,
+        0
+      ]
+    }
+  ],
+  "approved_by": "demo data (approve your own)",
+  "approved_at": "2026-12-09T19:38:34+00:00",
+  "sha256": "b55edeedd9e02d9764f6dc29971ac2fa05bf7e77dfd53251d50586da8c14acae"
+}
