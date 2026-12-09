@@ -92,7 +92,7 @@ def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config
     if not state["enabled"]:
         return
     cfg = state["cfg"]
-    problems = runner.import_targets(cfg, cfg.modules or [str(cfg.root)])
+    problems = runner.import_targets(cfg, runner.default_targets(cfg))
     if problems:
         items.append(SpecItem.from_parent(session, name="specguard[import]", entry=None, setup_findings=problems))
     for entry in registry.all_specs():

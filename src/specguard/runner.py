@@ -49,6 +49,11 @@ def _py_files(path: Path) -> Iterable[Path]:
         yield f
 
 
+def default_targets(cfg: Config) -> list[str]:
+    """[tool.specguard] modules, or the whole project when that list is empty."""
+    return list(cfg.modules) or [str(cfg.root)]
+
+
 def import_targets(cfg: Config, targets: Iterable[str]) -> list[Finding]:
     """Import modules (dotted names) or .py files/directories so their specs register.
     Files are only imported if they mention specguard, to avoid running scripts."""
@@ -203,9 +208,16 @@ def run(cfg: Config, targets: Iterable[str] | None = None, *, spec_ids: Iterable
         run_audit: bool = True) -> Report:
     set_runtime_checks(False)  # we evaluate contracts ourselves
     report = Report()
-    report.findings += import_targets(cfg, list(targets) if targets else cfg.modules)
+    targets = list(targets) if targets else default_targets(cfg)
+    report.findings += import_targets(cfg, targets)
     wanted = set(spec_ids or [])
     entries = [e for e in registry.all_specs() if not wanted or e.id in wanted]
+    if not entries and not wanted:
+        report.findings.append(Finding(
+            ERROR, "<project>", "setup", "no @spec functions found in "
+            + ("the project" if targets == [str(cfg.root)] else ", ".join(targets)),
+            hint=("add @spec to the functions with real logic, or list their modules under "
+                  "[tool.specguard] modules in pyproject.toml")))
     for missing in sorted(wanted - {e.id for e in entries}):
         report.findings.append(Finding(ERROR, missing, "setup", "no spec registered with this id"))
     for entry in entries:

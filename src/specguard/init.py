@@ -10,6 +10,7 @@ from pathlib import Path
 from . import config
 
 START, END = "<!-- specguard:start -->", "<!-- specguard:end -->"
+REQUIREMENT = "specguard @ git+https://github.com/therealkeymonkey/specguard"
 
 
 def _template(name: str) -> str:
@@ -74,9 +75,38 @@ def ensure_pyproject(root: Path) -> str:
     return "created pyproject.toml with [tool.specguard]"
 
 
+def ensure_dependency(root: Path) -> str:
+    """Add specguard to [project].dependencies, editing the text so comments and layout survive."""
+    py = root / "pyproject.toml"
+    text = py.read_text() if py.exists() else ""
+    header = re.search(r"^\[project\][ \t]*$", text, re.M)
+    if not header:
+        return f"no [project] table in pyproject.toml; add {REQUIREMENT!r} to your dependencies"
+    nxt = re.search(r"^\[", text[header.end():], re.M)
+    end = header.end() + (nxt.start() if nxt else len(text) - header.end())
+    section = text[header.end():end]
+    if re.search(r"""["']specguard\b""", section):
+        return "specguard is already a project dependency"
+    deps = re.search(r"^dependencies\s*=\s*\[", section, re.M)
+    if deps:
+        at = header.end() + deps.end()
+        after = text[at:].lstrip(" \t")[:1]
+        if after == "]":
+            insert = f'"{REQUIREMENT}"'
+        elif after in ("\n", "\r"):
+            insert = f'\n    "{REQUIREMENT}",'
+        else:
+            insert = f'"{REQUIREMENT}", '
+        text = text[:at] + insert + text[at:]
+    else:
+        text = text[:header.end()] + f'\ndependencies = ["{REQUIREMENT}"]' + text[header.end():]
+    py.write_text(text)
+    return "added specguard to [project] dependencies"
+
+
 def run(root: Path, *, claude_md: bool = True, agents_md: bool = True, claude_code: bool = False,
         precommit: bool = False, ci: bool = False) -> list[str]:
-    out = [ensure_pyproject(root)]
+    out = [ensure_pyproject(root), ensure_dependency(root)]
     cfg = config.load(root)
     cfg.locked_path.mkdir(parents=True, exist_ok=True)
     keep = cfg.locked_path / ".gitkeep"

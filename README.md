@@ -84,7 +84,7 @@ specguard hook pre-edit|post-edit           # used by the Claude Code hooks
 
 Exit codes: `0` clean, `1` errors, `3` warnings only (`--strict` turns warnings into `1`), `2` usage problem.
 
-Targets are modules or paths. By default they come from `[tool.specguard] modules` in pyproject.toml. When scanning paths, only files that mention specguard are imported.
+Targets are modules or paths. By default they come from `[tool.specguard] modules` in pyproject.toml. If that list is empty, the whole project is scanned. When scanning paths, only files that mention specguard are imported. Finding no specs at all is an error, so a misconfigured project can't pass by checking nothing.
 
 Example `--json` output for a boundary bug:
 
@@ -104,9 +104,9 @@ The JSON Schema is at `specguard.report.SCHEMA`.
 
 `specguard init` sets up a project:
 
-- adds `[tool.specguard]` to pyproject.toml
+- adds `[tool.specguard]` to pyproject.toml, and specguard to `[project].dependencies` if there is a `[project]` table
 - creates `specs/locked/`
-- adds a short conventions block to `CLAUDE.md` and `AGENTS.md`, between markers, without touching existing content
+- adds a short conventions block to `CLAUDE.md` and `AGENTS.md`, between markers, without touching existing content. The block covers the rules, the `@spec` options and the examples file format, so an agent doesn't have to read specguard's source
 
 Optional flags:
 

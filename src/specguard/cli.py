@@ -32,7 +32,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_audit(args: argparse.Namespace) -> int:
     cfg = config.load()
     report = Report()
-    report.findings += runner.import_targets(cfg, args.targets or cfg.modules)
+    report.findings += runner.import_targets(cfg, args.targets or runner.default_targets(cfg))
     entries = [e for e in registry.all_specs() if not args.spec or e.id in args.spec]
     for e in entries:
         report.findings += runner.audit_findings(e, cfg)
@@ -70,7 +70,7 @@ def cmd_lock(args: argparse.Namespace) -> int:
         print(f"{path} is for spec {lf.spec!r}", file=sys.stderr)
         return 2
 
-    problems = runner.import_targets(cfg, args.targets or cfg.modules)
+    problems = runner.import_targets(cfg, args.targets or runner.default_targets(cfg))
     entry = None
     try:
         entry = registry.get(args.spec_id)
@@ -154,7 +154,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
     if path is not None and path.suffix != ".py":
         return 0
     set_runtime_checks(False)
-    report = runner.run(cfg, None if cfg.modules else [str(cfg.root)])
+    report = runner.run(cfg)
     if report.errors or (report.warnings and not args.errors_only):
         print("specguard found problems after this edit. Fix them before moving on:\n" + report.to_json(),
               file=sys.stderr)

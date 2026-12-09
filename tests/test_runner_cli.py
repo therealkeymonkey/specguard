@@ -121,3 +121,19 @@ def test_import_error_is_reported(project):
     project.write_code("import does_not_exist_xyz\n")
     r = _run(project)
     assert r.errors[0].check == "setup" and "could not import" in r.errors[0].message
+
+
+def test_empty_modules_scans_the_project(project, capsys):
+    (project.root / "pyproject.toml").write_text('[tool.specguard]\nmodules = []\n')
+    project.write_code(CODE.format(op=">"))
+    project.write_cases("P-1", CASES)
+    assert cli.main(["check", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["specs"] == 1
+
+
+def test_finding_no_specs_is_an_error(project, capsys):
+    (project.root / "pyproject.toml").write_text('[tool.specguard]\nmodules = []\n')
+    (project.root / "plain.py").write_text("def f(x):\n    return x\n")
+    assert cli.main(["check", "--json"]) == 1
+    [f] = json.loads(capsys.readouterr().out)["findings"]
+    assert f["check"] == "setup" and "no @spec functions found in the project" in f["message"]
