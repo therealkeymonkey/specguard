@@ -235,10 +235,10 @@ def _diverse(idx: list[int], inputs: list[Any]) -> list[int]:
 
 # ------------------------------------------------------------------ accepted changes
 
-def load_accepted(root: Path, base_sha: str) -> dict[str, str]:
-    """Trusted approvals (name -> reason). See approvals.py for signing and staleness rules."""
+def load_accepted(root: Path, base_sha: str, kind: str = "behavior") -> dict[str, str]:
+    """Trusted approvals of one kind (name -> reason). See approvals.py for signing and staleness rules."""
     from . import approvals
-    return approvals.load(root, base_sha).trusted
+    return approvals.load(root, base_sha).of_kind(kind)
 
 
 def accept(root: Path, base_sha: str, name: str, reason: str, *, kind: str | None = None,
@@ -248,18 +248,23 @@ def accept(root: Path, base_sha: str, name: str, reason: str, *, kind: str | Non
     return approvals.record(root, base_sha, name, reason, kind=kind, key=key, signer=signer)
 
 
+def _event_category(blocked: str) -> str:
+    if blocked.startswith("write to"):
+        return "file write"
+    if blocked.startswith(("os.remove", "os.rmdir", "shutil.rmtree", "os.truncate")):
+        return "file deletion"
+    if blocked.startswith("socket"):
+        return "network"
+    if blocked.startswith(("subprocess", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "pty")):
+        return "process"
+    if blocked.startswith("sys.addaudithook"):
+        return "audit hook"
+    return "file system"
+
+
 def _runtime_capability(mod: str, name: str, blocked: str, accepted: dict[str, str]) -> Finding:
     """The current version attempted a side effect (in the sandbox) that the base version never did."""
-    if blocked.startswith("write to"):
-        cat = "file write"
-    elif blocked.startswith(("os.remove", "os.rmdir", "shutil.rmtree", "os.truncate")):
-        cat = "file deletion"
-    elif blocked.startswith("socket"):
-        cat = "network"
-    elif blocked.startswith(("subprocess", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "pty")):
-        cat = "process"
-    else:
-        cat = "file system"
+    cat = _event_category(blocked)
     approval = f"{mod}:{name}:{cat}"
     msg = f"at runtime, {name} now attempts {blocked}, which the base version never did ({cat})"
     if approval in accepted:
@@ -298,6 +303,7 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
         wanted = {str(Path(p)) for p in paths}
         files = [f for f in files if f.new in wanted or f.old in wanted]
     accepted = load_accepted(root, base_sha)
+    accepted_caps = load_accepted(root, base_sha, "capability")
     for ch in [f for f in files if f.status == "D"]:
         try:
             names = sorted(n_ for n_ in _top_level_names(_git(root, "show", f"{base_sha}:{ch.old}"))
@@ -367,9 +373,18 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
                 qual = f"{mod}.{name}"
                 if cur.get("blocked"):
                     old = replay["functions"].get(name, {})
-                    if old.get("status") == "ok" and not any("blocked" in o for o in old.get("outputs", [])):
-                        res.report.findings.append(_runtime_capability(mod, name, cur["blocked"], accepted))
-                        continue
+                    if old.get("status") == "ok":
+                        # side effects the current version attempts that the base never did, by category
+                        old_cats = {_event_category(e) for o in old["outputs"] for e in o.get("events", [])}
+                        new_events: dict[str, str] = {}
+                        for o in cur.get("outputs", []):
+                            for e in o.get("events", []):
+                                new_events.setdefault(_event_category(e), e)
+                        gained = {c: e for c, e in new_events.items() if c not in old_cats}
+                        for cat, event in sorted(gained.items()):
+                            res.report.findings.append(_runtime_capability(mod, name, event, accepted_caps))
+                        if gained:
+                            continue
                 if cur["status"] != "ok":
                     reason = cur.get("reason", "skipped")
                     res.skipped[qual] = reason

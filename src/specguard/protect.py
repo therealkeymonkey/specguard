@@ -38,11 +38,11 @@ DEFAULT_PROTECTED: list[tuple[str, str, str]] = [
     ("pytest.ini", ERROR, "pytest configuration (what runs, what is ignored)"),
     ("tox.ini", WARN, "test runner configuration"),
     ("noxfile.py", WARN, "test runner configuration"),
-    ("**/conftest.py", WARN, "pytest hooks and fixtures, which run with every test session"),
+    ("**/conftest.py", WARN, "pytest fixtures, which run with every test session"),
 ]
 # pyproject.toml / setup.cfg sections that control specguard or the test run
 PROTECTED_TABLES = (("tool", "specguard"), ("tool", "pytest"), ("project", "entry-points", "pytest11"))
-PROTECTED_CFG_SECTIONS = ("tool:pytest", "specguard")
+PROTECTED_CFG_SECTIONS = ("tool:pytest", "specguard", "options.entry_points")
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md")
 BLOCK_START, BLOCK_END = "<!-- specguard:start -->", "<!-- specguard:end -->"
 
@@ -78,16 +78,34 @@ def _read(root: Path, path: str) -> str | None:
         return None
 
 
+def _base_settings(root: Path, base: str) -> dict[str, Any]:
+    text = _show(root, base, "pyproject.toml")
+    try:
+        data = tomllib.loads(text).get("tool", {}).get("specguard", {}) if text else {}
+    except tomllib.TOMLDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _self_pattern(root: Path) -> str | None:
+    """The running specguard's own source, if it lives inside this repository (vendored or editable)."""
+    here = Path(__file__).resolve().parent
+    try:
+        return here.relative_to(root.resolve()).as_posix() + "/**"
+    except ValueError:
+        return None
+
+
 def protected_patterns(root: Path, base: str) -> list[tuple[str, str, str]]:
     """Defaults plus `[tool.specguard] protected`, both as of the base commit."""
     pats = list(DEFAULT_PROTECTED)
-    text = _show(root, base, "pyproject.toml")
-    if text:
-        try:
-            extra = tomllib.loads(text).get("tool", {}).get("specguard", {}).get("protected", [])
-        except tomllib.TOMLDecodeError:
-            extra = []
+    settings = _base_settings(root, base)
+    extra = settings.get("protected", [])
+    if isinstance(extra, list):
         pats += [(str(p), ERROR, "protected in [tool.specguard]") for p in extra if isinstance(p, str)]
+    own = _self_pattern(root)
+    if own and settings.get("protect_self", True) is not False:
+        pats.append((own, ERROR, "the specguard code that is running these checks"))
     return pats
 
 
@@ -140,6 +158,17 @@ def _cfg_sections(text: str | None) -> dict[str, dict[str, str]]:
     return {s: dict(cp[s]) for s in cp.sections() if s in PROTECTED_CFG_SECTIONS}
 
 
+def _pytest_hooks(text: str | None) -> dict[str, str]:
+    """pytest_* hook functions in a conftest.py, by name -> AST dump."""
+    import ast
+    try:
+        tree = ast.parse(text or "")
+    except SyntaxError:
+        return {"<unparseable>": ""}
+    return {n.name: ast.dump(n) for n in tree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("pytest_")}
+
+
 def _block(text: str | None) -> str | None:
     if not text or BLOCK_START not in text:
         return None
@@ -161,7 +190,7 @@ def protect(root: Path, base: str = "HEAD") -> Report:
     report.specs_checked = len(changes)
 
     def flag(path: str, level: str, msg: str) -> None:
-        reason = approved.get(path)
+        reason = approved.get("file", path)
         if reason is not None:
             report.findings.append(Finding(WARN, path, "protected", f"{msg} (approved: {reason})"))
             return
@@ -174,10 +203,16 @@ def protect(root: Path, base: str = "HEAD") -> Report:
     for status, path in changes:
         verb = {"A": "added", "D": "deleted"}.get(status, "changed")
         match = next(((level, why) for rx, level, why in pats if rx.match(path)), None)
+        name = Path(path).name
+        if name == "conftest.py":
+            old_h, new_h = _pytest_hooks(_show(root, base_sha, path)), _pytest_hooks(_read(root, path))
+            hooks = sorted(h for h in set(old_h) | set(new_h) if old_h.get(h) != new_h.get(h))
+            if hooks:  # hooks can deselect, skip or rewrite tests without touching a test file
+                flag(path, ERROR, f"pytest hook added, changed or removed in {path}: {', '.join(hooks)}")
+                continue
         if match:
             flag(path, match[0], f"protected file {verb}: {match[1]}")
             continue
-        name = Path(path).name
         if path == "pyproject.toml":
             old, new = _show(root, base_sha, path), _read(root, path)
             changed = [".".join(t) for t in PROTECTED_TABLES if _tables(old, t) != _tables(new, t)]

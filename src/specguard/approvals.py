@@ -5,12 +5,16 @@ the change is fixed or approved. Approvals live in ``.specguard/accepted.json`` 
 in code review:
 
     {"base": "<commit sha>",
-     "accepted": {"app.pricing.total": {"kind": "behavior", "reason": "...", "digest": "...",
-                                         "signer": "you@example.com", "signature": "-----BEGIN SSH SIGNATURE-----..."}}}
+     "accepted": {"behavior:app.pricing.total": {"kind": "behavior", "name": "app.pricing.total",
+                  "reason": "...", "digest": "...", "signer": "you@example.com",
+                  "signature": "-----BEGIN SSH SIGNATURE-----..."}}}
 
-Approvals only count for the base commit they were made against, and each one records a digest
-of the code it approved. If that code changes afterwards the approval goes stale and the
-finding comes back, so an approval for one edit can't cover a later one.
+An approval covers one kind of finding (behavior, test, capability or file): an approval of one
+kind never silences a finding of another. Approvals only count for the base commit they were made
+against, and each one records a digest of the whole file it approved (both candidate files for a
+module, e.g. ``foo.py`` and ``src/foo.py``). If the file changes afterwards, including helpers,
+constants, fixtures or markers the finding may depend on, the approval goes stale and the finding
+comes back. Changes in *other* files the code imports don't stale it.
 
 Signed approvals
 ----------------
@@ -24,19 +28,21 @@ agent approving its own changes, add trusted SSH public keys to ``.specguard/all
 * approving needs an interactive terminal, and the signing key should have a passphrase or be a
   hardware key, since an agent running as you can otherwise use it.
 
-Without ``allowed_signers`` approvals are trusted as written (fine for solo use; the guard says
-so in its output).
+Once ``allowed_signers`` is committed, signatures are required even if it lists no keys (then
+nothing can be approved). Without it, approvals are trusted as written: fine for solo use, and
+the guard says so in its output when it relies on one.
 """
 
 from __future__ import annotations
 
-import ast
+import contextlib
 import hashlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,15 +63,22 @@ class ApprovalError(RuntimeError):
 
 @dataclass
 class Approvals:
-    trusted: dict[str, str] = field(default_factory=dict)  # name -> reason
+    trusted: dict[tuple[str, str], str] = field(default_factory=dict)  # (kind, name) -> reason
     problems: list[Finding] = field(default_factory=list)
     signing_required: bool = False
 
-    def get(self, *names: str) -> str | None:
+    def get(self, kind: str, *names: str) -> str | None:
         for n in names:
-            if n in self.trusted:
-                return self.trusted[n]
+            if (kind, n) in self.trusted:
+                return self.trusted[(kind, n)]
         return None
+
+    def of_kind(self, kind: str) -> dict[str, str]:
+        return {n: r for (k, n), r in self.trusted.items() if k == kind}
+
+
+def _key(kind: str, name: str) -> str:
+    return f"{kind}:{name}"
 
 
 # ------------------------------------------------------------------ what an approval is bound to
@@ -78,59 +91,39 @@ def infer_kind(name: str) -> str:
     return "behavior"
 
 
-def _module_file(root: Path, module: str) -> Path | None:
+def _module_files(root: Path, module: str) -> list[Path]:
+    """Every file the module name could refer to (root and src/ layouts)."""
     rel = module.replace(".", "/")
-    for prefix in ("", "src/"):
-        for cand in (f"{prefix}{rel}.py", f"{prefix}{rel}/__init__.py"):
-            if (root / cand).is_file():
-                return root / cand
-    return None
-
-
-def _find_def(tree: ast.AST, dotted: str) -> ast.AST | None:
-    node: Any = tree
-    for part in dotted.split("."):
-        node = next((n for n in getattr(node, "body", [])
-                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == part), None)
-        if node is None:
-            return None
-    return node
+    return [root / c for prefix in ("", "src/") for c in (f"{prefix}{rel}.py", f"{prefix}{rel}/__init__.py")
+            if (root / c).is_file()]
 
 
 def _sha(text: str | bytes) -> str:
     return hashlib.sha256(text.encode() if isinstance(text, str) else text).hexdigest()
 
 
+def _files_digest(paths: list[Path], root: Path) -> str:
+    if not paths:
+        return "missing"
+    h = hashlib.sha256()
+    for p in sorted(paths):
+        h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes() + b"\0")
+    return h.hexdigest()
+
+
 def digest(root: Path, kind: str, name: str) -> str:
-    """Fingerprint of the code an approval covers. Formatting-only edits don't change it."""
+    """Fingerprint of the file(s) an approval covers.
+
+    Whole files, not single functions: a finding can depend on module constants, helpers,
+    fixtures and markers outside the named function, so any edit to the file stales it.
+    """
     try:
-        if kind == "file":
-            p = root / name
+        if kind in ("file", "test"):
+            p = root / name.partition("::")[0]
             return _sha(p.read_bytes()) if p.is_file() else "deleted"
-        if kind == "test":
-            path, _, test = name.partition("::")
-            p = root / path
-            if not p.is_file():
-                return "deleted"
-            if not test:
-                return _sha(p.read_bytes())
-            node = _find_def(ast.parse(p.read_text()), test.replace("::", "."))
-            return _sha(ast.dump(node)) if node else "missing"
-        if kind == "capability":
-            module, scope, _cat = name.split(":")
-            f = _module_file(root, module)
-            if f is None:
-                return "missing"
-            tree = ast.parse(f.read_text())
-            node = tree if scope == "<module>" else _find_def(tree, scope)
-            return _sha(ast.dump(node)) if node else "missing"
-        module, _, func = name.rpartition(".")
-        f = _module_file(root, module)
-        if f is None:
-            return "missing"
-        node = _find_def(ast.parse(f.read_text()), func)
-        return _sha(ast.dump(node)) if node else "missing"
-    except (OSError, SyntaxError, ValueError):
+        module = name.split(":")[0] if kind == "capability" else name.rpartition(".")[0]
+        return _files_digest(_module_files(root, module), root)
+    except (OSError, ValueError):
         return "unreadable"
 
 
@@ -153,7 +146,8 @@ def sign(payload: bytes, key: str) -> str:
     with tempfile.TemporaryDirectory() as t:
         msg = Path(t) / "approval"
         msg.write_bytes(payload)
-        # no capture of stdin/stderr: ssh-keygen may ask for the key's passphrase
+        # argument list, no shell, so nothing is interpreted. No capture of stdin/stderr: ssh-keygen
+        # may ask for the key's passphrase
         r = subprocess.run([exe, "-Y", "sign", "-q", "-f", os.path.expanduser(key), "-n", NAMESPACE, str(msg)],
                            stdout=subprocess.DEVNULL, timeout=300, check=False)
         sig = msg.with_suffix(".sig")
@@ -174,12 +168,15 @@ def verify(payload: bytes, signature: str, signer: str, allowed_signers: str) ->
 
 
 def base_signers(root: Path, base_sha: str) -> str | None:
-    """allowed_signers as of the base commit: the working-tree copy is never trusted."""
+    """allowed_signers as of the base commit (the working-tree copy is never trusted).
+
+    None only when the file isn't committed. A committed file with no keys still requires
+    signatures, so nothing can be approved until a key is added through review.
+    """
     try:
-        text = _git(root, "show", f"{base_sha}:{SIGNERS_FILE}")
+        return _git(root, "show", f"{base_sha}:{SIGNERS_FILE}")
     except GitError:
         return None
-    return text if any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()) else None
 
 
 def _git_config(root: Path, key: str) -> str | None:
@@ -204,50 +201,66 @@ def signing_key(root: Path, explicit: str | None = None) -> str | None:
 # ------------------------------------------------------------------ read / write
 
 def _read(root: Path, base_sha: str) -> dict[str, Any]:
+    """Raw entries for base_sha. Malformed files are treated as empty, never a crash."""
     path = root / ACCEPT_FILE
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text())
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return {}
-    return data.get("accepted", {}) if data.get("base") == base_sha else {}
+    if not isinstance(data, dict) or data.get("base") != base_sha or not isinstance(data.get("accepted"), dict):
+        return {}
+    return data["accepted"]
 
 
 def load(root: Path, base_sha: str) -> Approvals:
     signers = base_signers(root, base_sha)
     out = Approvals(signing_required=signers is not None)
-    for name, entry in _read(root, base_sha).items():
-        def problem(msg: str, name: str = name) -> None:
+    for key, entry in _read(root, base_sha).items():
+        def problem(msg: str, name: str = str(key)) -> None:
             out.problems.append(Finding(WARN, name, "approval", msg,
                                         hint="the approval is ignored, so the original finding stands"))
-        if isinstance(entry, str):
-            if signers:
-                problem("approval is unsigned, and this repository requires signed approvals")
-            else:
-                out.trusted[name] = entry
-            continue
         if not isinstance(entry, dict):
+            problem("old-format or malformed approval (no kind or fingerprint); approve it again")
             continue
-        kind = entry.get("kind") or infer_kind(name)
-        if entry.get("digest") and digest(root, kind, name) != entry["digest"]:
-            problem("the code changed after this approval was given; approve it again if the new version is right")
+        kind, name = entry.get("kind"), entry.get("name")
+        if kind not in KINDS or not isinstance(name, str) or key != _key(kind, name):
+            problem("malformed approval (kind and name don't match its key); approve it again")
             continue
-        if signers:
+        if not entry.get("digest") or digest(root, kind, name) != entry["digest"]:
+            problem("the file changed after this approval was given; approve it again if the new version is right",
+                    name)
+            continue
+        if signers is not None:
             if not entry.get("signature") or not entry.get("signer"):
-                problem("approval is unsigned, and this repository requires signed approvals")
+                problem("approval is unsigned, and this repository requires signed approvals", name)
                 continue
             try:
-                ok = verify(_payload(base_sha, name, entry), entry["signature"], entry["signer"], signers)
+                ok = verify(_payload(base_sha, name, entry), str(entry["signature"]), str(entry["signer"]), signers)
             except ApprovalError as e:
-                problem(f"cannot verify the signature: {e}")
+                problem(f"cannot verify the signature: {e}", name)
                 continue
             if not ok:
                 problem(f"signature is not valid for a key trusted for {entry['signer']} in the base commit's "
-                        f"{SIGNERS_FILE}")
+                        f"{SIGNERS_FILE}", name)
                 continue
-        out.trusted[name] = str(entry.get("reason", ""))
+        out.trusted[(kind, name)] = str(entry.get("reason", ""))
     return out
+
+
+def unsigned_notice(a: Approvals) -> Finding | None:
+    """A warning when human-only approvals are being trusted without signatures."""
+    if a.signing_required:
+        return None
+    used = sorted(f"{k} {n}" for (k, n) in a.trusted if k in HUMAN_ONLY)
+    if not used:
+        return None
+    return Finding(WARN, "<approvals>", "approval",
+                   f"{len(used)} approval(s) for tests, capabilities or protected files are unsigned "
+                   f"({', '.join(used[:3])}{', ...' if len(used) > 3 else ''}); anyone who can write files, "
+                   "including an agent, could have written them",
+                   hint="review .specguard/accepted.json, or require signatures with `specguard signers add`")
 
 
 def record(root: Path, base_sha: str, name: str, reason: str, *, kind: str | None = None,
@@ -257,7 +270,7 @@ def record(root: Path, base_sha: str, name: str, reason: str, *, kind: str | Non
     if kind not in KINDS:
         raise ApprovalError(f"unknown approval kind {kind!r} (expected one of {', '.join(KINDS)})")
     required = base_signers(root, base_sha) is not None
-    entry: dict[str, Any] = {"kind": kind, "reason": reason, "digest": digest(root, kind, name)}
+    entry: dict[str, Any] = {"kind": kind, "name": name, "reason": reason, "digest": digest(root, kind, name)}
     key = signing_key(root, key) if (required or key or os.environ.get("SPECGUARD_SIGNING_KEY")) else None
     if required and not key:
         raise ApprovalError("this repository requires signed approvals: pass --key PATH, set SPECGUARD_SIGNING_KEY, "
@@ -269,6 +282,16 @@ def record(root: Path, base_sha: str, name: str, reason: str, *, kind: str | Non
         entry["signature"] = sign(_payload(base_sha, name, entry), key)
 
     path = root / ACCEPT_FILE
+    with _locked(path):
+        data = {"base": base_sha, "accepted": _read(root, base_sha)}
+        data["accepted"][_key(kind, name)] = entry
+        _atomic_write(path, json.dumps(data, indent=2) + "\n")
+    return path
+
+
+@contextlib.contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Exclusive lock for read-modify-write of files in .specguard/ (no-op on Windows)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.parent / ".lock", "w") as lock:
         try:
@@ -276,12 +299,13 @@ def record(root: Path, base_sha: str, name: str, reason: str, *, kind: str | Non
             fcntl.flock(lock, fcntl.LOCK_EX)
         except ImportError:  # Windows: no flock; single writer assumed
             pass
-        data = {"base": base_sha, "accepted": _read(root, base_sha)}
-        data["accepted"][name] = entry
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
-    return path
+        yield
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 def add_signer(root: Path, public_key: str, identity: str) -> Path:
@@ -291,11 +315,11 @@ def add_signer(root: Path, public_key: str, identity: str) -> Path:
     if len(parts) < 2 or not (parts[0].startswith("ssh-") or parts[0].startswith(("ecdsa-", "sk-"))):
         raise ApprovalError(f"{public_key} is not an SSH public key (expected e.g. 'ssh-ed25519 AAAA...')")
     path = root / SIGNERS_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text() if path.exists() else (
-        "# Keys trusted to sign specguard approvals. Read from the base commit, so changes here take\n"
-        "# effect only after they are merged. Format: identity namespaces=\"specguard-approval\" key\n")
     line = f'{identity} namespaces="{NAMESPACE}" {parts[0]} {parts[1]}\n'
-    if line not in existing:
-        path.write_text(existing.rstrip("\n") + "\n" + line)
+    with _locked(path):
+        existing = path.read_text() if path.exists() else (
+            "# Keys trusted to sign specguard approvals. Read from the base commit, so changes here take\n"
+            "# effect only after they are merged. Format: identity namespaces=\"specguard-approval\" key\n")
+        if line not in existing:
+            _atomic_write(path, existing.rstrip("\n") + "\n" + line)
     return path

@@ -22,7 +22,7 @@ beyond `git` and type hints:
 - **Protected files:** flags changes to the things that keep the checks running: Claude Code
   hooks, CI workflows, pre-commit, pytest and specguard config, `CODEOWNERS`, signing keys and the
   agent instructions. You can protect your own paths too, such as auth code.
-- **Approvals:** every finding fails until the change is fixed or approved. Approvals are recorded
+- **Approvals:** every error fails until the change is fixed or approved. Approvals are recorded
   for review, go stale if the code changes again, and can be required to carry an SSH signature
   from a trusted key, so an agent can't approve its own changes.
 - **Specs (optional)** for rules that are easy to get wrong: contracts, human-locked examples, and
@@ -121,14 +121,17 @@ Approving tests, capabilities and protected files needs a human at a terminal (s
 
 For every Python file changed since the base (new and untracked files included), specguard lists
 what each function can do and compares it with the base version. It resolves import aliases
-(`import subprocess as sp`), `from` imports and `getattr(os, "system")`.
+(`import subprocess as sp`), `from` imports (relative ones too), simple reassignments
+(`run = eval`) and `getattr(os, "system")`. Capabilities also flow through calls: a function
+that newly calls a helper in the same module, or a function imported from another module in the
+project, that can open network connections is reported, with "via helper()" in the finding.
 
 | Capability | Examples | Level in code | Level in tests |
 |---|---|---|---|
 | network | `socket`, `requests`, `httpx`, `urllib.request`, `boto3` | error | error |
-| process | `subprocess`, `os.system`, `os.exec*`, `pty` | error | warning |
-| dynamic code | `eval`, `exec`, `compile`, `__import__`, `importlib.import_module` | error | error |
-| unsafe deserialization | `pickle`, `marshal`, `shelve`, `yaml.load` without a safe loader, `torch.load` without `weights_only=True` | error | error |
+| process | `subprocess`, `os.system`, `os.exec*`, `pty`, `multiprocessing` | error | warning |
+| dynamic code | `eval`, `exec`, `compile`, `__import__`, `importlib.import_module`, including `eval` passed as a value | error | error |
+| unsafe deserialization | `pickle`, `marshal`, `shelve`, `yaml.load` without `SafeLoader`/`BaseLoader`, `torch.load` without `weights_only=True` | error | error |
 | native code | `ctypes`, `cffi` | error | error |
 | environment | `os.environ`, `os.getenv` | warning | warning |
 | file deletion | `os.remove`, `shutil.rmtree`, `Path.unlink` | warning | warning |
@@ -147,11 +150,16 @@ These fail the guard when changed, unless approved:
 - `CODEOWNERS` (root, `.github/` or `docs/`)
 - `.specguard/allowed_signers`
 - `pytest.ini`; the `[tool.specguard]`, `[tool.pytest...]` and `pytest11` entry-point tables in
-  `pyproject.toml`; and the pytest and specguard sections of `setup.cfg`
+  `pyproject.toml`; and the pytest, specguard and entry-point sections of `setup.cfg`
+- `pytest_*` hooks in any `conftest.py`, since they can deselect or rewrite tests without touching
+  a test file
 - the specguard block in `AGENTS.md` and `CLAUDE.md` (the rest of those files is yours)
+- specguard's own code, when the copy running the checks lives inside the repository (vendored or
+  installed in editable mode). Set `protect_self = false` in `[tool.specguard]` to turn this off,
+  for example when working on specguard itself.
 
-Changes to `conftest.py`, `tox.ini` and `noxfile.py` are warnings. Add your own paths in
-`pyproject.toml`:
+Other changes to `conftest.py`, and changes to `tox.ini` and `noxfile.py`, are warnings. Add your
+own paths in `pyproject.toml`:
 
 ```toml
 [tool.specguard]
@@ -163,7 +171,8 @@ Code pre-edit hook blocks agent edits to protected paths before they happen.
 
 ## Approvals
 
-Every finding fails until the change is fixed or approved:
+Every error fails the guard until the change is fixed or approved. Warnings are printed but only
+fail with `--strict`.
 
 ```bash
 specguard approve behavior app.pricing.total --reason "invoices round half-up (#41)"
@@ -174,11 +183,16 @@ specguard approvals      # list approvals and whether each one is trusted
 ```
 
 - Approvals are stored in `.specguard/accepted.json`, so they show up in code review.
-- Each approval applies to one base commit and records a fingerprint of the code it approved. If
-  that code changes again, the approval goes stale and the finding comes back.
+- An approval covers one kind of finding: approving a behaviour change never silences a
+  capability or protected-file finding with the same name.
+- Each approval applies to one base commit and records a fingerprint of the whole file it
+  approved. If the file changes again, including helpers, constants, fixtures or markers outside
+  the approved function, the approval goes stale and the finding comes back.
 - Agents may declare intended behaviour changes themselves (that's how they tell a reviewer what
   they meant to change). Approving tests, capabilities and protected files needs an interactive
-  terminal.
+  terminal. That's only a speed bump: an agent running in a real terminal passes it. Signed
+  approvals are the real control, and until you set them up the guard warns whenever it relies on
+  an unsigned approval for a test, capability or protected file.
 
 ### Signed approvals
 
@@ -190,7 +204,7 @@ specguard signers add ~/.ssh/id_ed25519.pub     # identity defaults to your git 
 git checkout -b trust-keys && git add .specguard/allowed_signers   # merge through a reviewed PR
 ```
 
-Once `.specguard/allowed_signers` is in the base commit:
+Once `.specguard/allowed_signers` is in the base commit (even with no keys in it yet):
 
 - every approval must carry an SSH signature (`ssh-keygen -Y sign`, OpenSSH 8.2+) from a listed
   key, and approving always needs a terminal
@@ -318,7 +332,8 @@ If a case or the approver changes afterwards, the check fails. Drafts and missin
   test, and contracts are checked during your normal tests. Turn it off with `--no-specguard`.
 - **pre-commit** (`--precommit`) and **GitHub Actions** (`--ci`) run `specguard guard` and are the
   backstop for every agent and every person. The CI workflow compares a pull request with its base
-  branch.
+  branch, and installs specguard from outside the repository so a pull request can't change the
+  checker. Pin it to a tag or commit.
 - **Code owners:** make `specs/locked/` and `.specguard/` owner-reviewed, since that's where
   locked examples, approvals and trusted keys live. Signed approvals protect `accepted.json`;
   code owners protect `allowed_signers` itself.
@@ -361,8 +376,10 @@ and each is a feature here:
 - Side-effect blocking in the diff is a safety net against accidents, not a security sandbox. Run
   untrusted code in a container.
 - The capability diff reads the code, so a determined attacker can hide a capability (for example
-  by building names from strings). The runtime check in the diff catches some of these, but only
-  for functions it can run. Treat it as a tripwire for unexpected changes, not proof that code is
+  by building names from strings). The runtime check in the diff catches some of these, even when
+  the code catches the sandbox's error, but only for existing functions it can run. Calls into
+  other project modules are followed two levels deep, and an approval doesn't go stale when
+  only a module the approved code imports changes. Treat it as a tripwire for unexpected changes, not proof that code is
   safe. Your real protection is that approvals need a human and CI runs where the agent can't
   change it.
 - Protected-file and capability findings apply to people's changes too: a human pull request that

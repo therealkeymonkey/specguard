@@ -257,7 +257,7 @@ def tamper(root: Path, base: str = "HEAD") -> Report:
     except GitError as e:
         report.findings.append(Finding(ERROR, "<tamper>", "setup", f"git: {e}"))
         return report
-    accepted = load_accepted(root, base_sha)
+    accepted = load_accepted(root, base_sha, "test")
     files = 0
     for line in changed.splitlines():
         status, _, rest = line.partition("\t")

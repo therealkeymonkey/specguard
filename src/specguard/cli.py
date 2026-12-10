@@ -65,7 +65,7 @@ def _approve(root: Path, kind: str, name: str, reason: str, base: str, key: str 
     except approvals.ApprovalError as e:
         print(str(e), file=sys.stderr)
         return 2
-    entry = json.loads(path.read_text())["accepted"][name]
+    entry = json.loads(path.read_text())["accepted"][f"{kind}:{name}"]
     signed = f", signed by {entry['signer']}" if entry.get("signature") else ""
     print(f"approved {kind} change {name}{signed} (recorded in {path.relative_to(root)} for review)")
     return 0
@@ -88,8 +88,8 @@ def cmd_approvals(args: argparse.Namespace) -> int:
         return 2
     a = approvals.load(root, sha)
     print(f"approvals against {sha[:12]} ({'signatures required' if a.signing_required else 'unsigned allowed'}):")
-    for name, reason in sorted(a.trusted.items()):
-        print(f"  ok       {name}: {reason}")
+    for (kind, name), reason in sorted(a.trusted.items()):
+        print(f"  ok       {kind} {name}: {reason}")
     for f in a.problems:
         print(f"  ignored  {f.spec}: {f.message}")
     if not a.trusted and not a.problems:
@@ -130,7 +130,9 @@ def guard_report(base: str = "HEAD", examples: int = 100, cfg: config.Config | N
     specs = runner.run(cfg)
     spec_findings = [f for f in specs.findings if not f.message.startswith("no @spec functions found")]
     try:
-        approval_problems = approvals.load(root, base).problems
+        loaded = approvals.load(root, base)
+        notice = approvals.unsigned_notice(loaded)
+        approval_problems = loaded.problems + ([notice] if notice else [])
     except behavior.GitError:
         approval_problems = []
     report = Report(label="specs")
