@@ -25,9 +25,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent))
-from run import (SYSTEM, Result, extract_code, feedback, first_prompt, hidden_score,  # noqa: E402
-                 retry_prompt, setup_workdir, summarise)
-from tasks import TASKS  # noqa: E402
+from run import (SYSTEM, TASKSETS, Result, extract_code, feedback, first_prompt, hidden_score,  # noqa: E402
+                 load_taskset, retry_prompt, setup_workdir, summarise)
 
 PREAMBLE = SYSTEM + " Do not use any tools: no file reads, no commands, no searches. Work only from this message.\n\n"
 # When agents relay prompts via files, they get exactly two tool calls per round (read prompt,
@@ -63,11 +62,19 @@ def _workdir(d: Path, c: dict[str, Any]) -> Path:
     return wd
 
 
-def _task(tid: str) -> dict[str, Any]:
-    return next(t for t in TASKS if t["id"] == tid)
+def _tasks(name: str) -> list[dict[str, Any]]:
+    tasks, prelude = load_taskset(name)
+    for t in tasks:
+        t["_prelude"] = prelude
+    return tasks
+
+
+def _task(tid: str, taskset: str = "basic") -> dict[str, Any]:
+    return next(t for t in _tasks(taskset) if t["id"] == tid)
 
 
 def cmd_init(a: argparse.Namespace) -> None:
+    TASKS = _tasks(a.taskset)
     known = {t["id"] for t in TASKS}
     unknown = sorted(set(a.tasks or []) - known)
     if unknown:
@@ -75,11 +82,11 @@ def cmd_init(a: argparse.Namespace) -> None:
     d = Path(a.dir).resolve()
     d.mkdir(parents=True, exist_ok=False)
     try:
-        state: dict[str, Any] = {"rounds": a.rounds, "cells": {}}
+        state: dict[str, Any] = {"rounds": a.rounds, "taskset": a.taskset, "cells": {}}
         for t in TASKS:
             if a.tasks and t["id"] not in a.tasks:
                 continue
-            for cond in ("A", "B"):
+            for cond in a.conditions:
                 cell = f"{t['id']}_{cond}"
                 wd = setup_workdir(t, cond, d / "work")
                 (d / "prompts").mkdir(exist_ok=True)
@@ -107,7 +114,7 @@ def cmd_submit(a: argparse.Namespace) -> None:
     c = state["cells"][a.cell]
     if c["done"]:
         sys.exit(f"{a.cell} is already done")
-    task, wd = _task(c["task"]), _workdir(d, c)
+    task, wd = _task(c["task"], state.get("taskset", "basic")), _workdir(d, c)
     reply = Path(a.reply).read_text()
     sha = hashlib.sha256(reply.encode()).hexdigest()
     if sha == c.get("last_reply_sha"):
@@ -143,7 +150,8 @@ def cmd_report(a: argparse.Namespace) -> None:
     for cell, c in state["cells"].items():
         r = Result(c["task"], c["condition"], 1, rounds=c["round"], feedback_passed=c["feedback_passed"],
                    tokens=c["tokens"], degenerate_warnings_seen=c["degenerate"])
-        r.hidden_passed, r.hidden_total = hidden_score(_task(c["task"]), _workdir(d, c))
+        r.hidden_passed, r.hidden_total = hidden_score(_task(c["task"], state.get("taskset", "basic")),
+                                                       _workdir(d, c))
         expected = 2 * c["round"] * a.tools_per_round
         if c.get("tool_uses") is not None and a.tools_per_round and c["tool_uses"] != expected:
             r.error = f"model used {c['tool_uses']} tools (expected {expected})"
@@ -159,7 +167,10 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("init"); i.add_argument("dir"); i.add_argument("--tasks", nargs="*")
-    i.add_argument("--rounds", type=_positive, default=4); i.set_defaults(f=cmd_init)
+    i.add_argument("--rounds", type=_positive, default=4)
+    i.add_argument("--taskset", choices=sorted(TASKSETS), default="basic")
+    i.add_argument("--conditions", nargs="+", choices=["A", "B"], default=["A", "B"])
+    i.set_defaults(f=cmd_init)
     n = sub.add_parser("next"); n.add_argument("dir"); n.set_defaults(f=cmd_next)
     s = sub.add_parser("submit"); s.add_argument("dir"); s.add_argument("cell"); s.add_argument("reply")
     s.add_argument("--tokens", type=int, default=0); s.add_argument("--tool-uses", type=int, default=None)

@@ -3,8 +3,25 @@
 
 This project uses `specguard` to check AI-written code. Follow these rules:
 
-- Every public function with real logic gets `@spec("AREA-NNN", intent="...")`. Write the intent as one
-  or two plain sentences saying what the function must do, including thresholds and edge cases.
+- After changing code, run `specguard guard --json` and deal with every error before moving on.
+  It compares your changes with the last commit:
+  - **`regression`**: a function now behaves differently from before on some inputs. If the
+    change was asked for, record it with `specguard diff --accept module.func --reason "..."`
+    (a reviewer will see it). If it wasn't asked for, restore the old behaviour.
+  - **`tamper`**: a test was weakened (removed, skipped, fewer asserts, looser tolerance, an
+    assert that can't fail). Restore it. If you believe a test is genuinely wrong, stop and
+    explain why to the user. Never weaken a test just to make it pass.
+
+- Give public functions type hints: the behaviour diff generates inputs from them, and functions
+  without hints can't be checked.
+- Make every change in the smallest scope that does the job. If a shared helper needs different
+  behaviour for one caller, don't change it for all callers.
+
+Specs are optional, for functions with rules that are easy to get wrong (money, time, parsing,
+business rules):
+
+- Add `@spec("AREA-NNN", intent="...")`. Write the intent as one or two plain sentences saying what
+  the function must do, including thresholds and edge cases.
 - Add `@requires(...)` for which inputs are valid, and at least one `@ensures(...)` or `@prop(...)`
   that relates outputs to inputs. Prefer properties you can state without knowing the answer, like
   "scales linearly with price" or "output is a permutation of the input".
@@ -15,8 +32,7 @@ This project uses `specguard` to check AI-written code. Follow these rules:
   - `strategies={"n": st.integers(1, 100)}` (Hypothesis strategies) controls the generated inputs
     when type hints aren't enough. If you import `hypothesis` directly, add it to the project's dependencies.
   - `raises=(ValueError,)` declares exceptions the function may raise for valid inputs.
-- After changing code, run `specguard check --json` and fix every error before moving on.
-  A `degenerate` warning means a trivial implementation (identity, constant, ...) would also pass
+- A `degenerate` warning means a trivial implementation (identity, constant, ...) would also pass
   your properties. Strengthen them instead of ignoring it.
 - Example cases live in `$locked_dir/<SPEC-ID>.json`. **Never edit approved files there.**
   For a new spec, write a draft and ask the user to review it and run `specguard lock <SPEC-ID>`:

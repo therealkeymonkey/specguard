@@ -1,37 +1,92 @@
 # specguard
 
-**Guardrails for AI-written Python: checks the coding agent can't quietly weaken.**
+**Guardrails for AI-written Python: catch what coding agents break, and stop them weakening tests.**
 
-Coding agents are good at making tests pass. That isn't the same as writing correct code. An agent
-that misunderstands a requirement writes wrong code and wrong tests that agree with each other. When
-a test fails, it may simply edit the test. specguard is a small Python library that makes the
-checks independent of the agent:
+Coding agents are good at making tests pass. That isn't the same as writing correct code. The bugs
+agents actually cause are mostly of two kinds: they change behaviour nobody asked them to change,
+and when a test fails they weaken the test. specguard catches both, with no setup beyond
+`git` and type hints:
 
-- **Contracts** state what a function must do in a few lines that a person can actually review.
-  This is the part of the job where a human adds the most value.
-- **Locked examples** are input/output cases a human approves. They're protected by a hash, so an
-  agent can propose cases but can't change approved ones without the check failing.
-- **A degenerate-implementation audit** tries trivial stand-ins (identity, a constant, "return the
-  first element", empty, None) against your properties. It warns when one of them would also pass,
-  meaning the properties are too weak to catch a real bug.
-- **Compact JSON reports** give the agent the failing input, the expected and actual values, and a
-  hint, without a traceback.
-- **Agent integration**: rules in `CLAUDE.md` and `AGENTS.md`, Claude Code hooks, a pytest plugin,
-  pre-commit and CI, so the checks run without relying on the agent to remember.
+- **Behaviour diff** (`specguard diff`): for every function in a changed file, runs the committed
+  version and your edited version on the same generated inputs and reports where they disagree.
+  Intended changes are recorded explicitly, so a reviewer sees them. No specs needed.
+- **Test-tamper check** (`specguard tamper`): compares changed test files with the committed
+  version and flags removed tests, fewer asserts, new skips or `xfail`s, loosened tolerances,
+  asserts that can't fail, and broad `except`s that swallow failures.
+- **Specs (optional)** for rules that are easy to get wrong: contracts, human-locked examples, and
+  an audit that warns when your properties are so weak a trivial implementation would pass.
 
-> **Status:** early prototype (0.1.0). The API may change. Whether it measurably improves agent
-> output is still an open question. The repository includes an experiment to find out, and results
-> are very welcome.
+`specguard guard` runs all three. Reports are compact JSON an agent can act on, and `specguard init`
+wires it into `CLAUDE.md` and `AGENTS.md`, Claude Code hooks, pytest, pre-commit and CI.
+
+> **Status:** early prototype (0.1.0). The API may change. Early experiments found that current
+> models rarely get a single, clearly specified function wrong, so the focus is now on catching
+> regressions and weakened tests. See [bench/RESULTS.md](bench/RESULTS.md).
 
 ## Quick start
 
 ```bash
 pip install git+https://github.com/therealkeymonkey/specguard   # Python 3.11+
 cd your-project
-specguard init --claude-code   # config, agent rules, hooks; add --precommit / --ci if you like
+specguard init --claude-code   # agent rules and hooks; add --precommit / --ci if you like
 ```
 
-Write a spec:
+After an agent (or you) edits code:
+
+```bash
+specguard guard          # behaviour diff + test-tamper check + specs, against the last commit
+specguard guard --json   # the same, for agents and tools
+specguard guard --base origin/main   # compare against a branch instead, e.g. in CI
+```
+
+Say an agent was asked to make invoices round half-up, and changed a rounding helper shared with
+line totals:
+
+```
+ERROR app.pricing.line_total [regression] behaviour changed on 17/100 generated inputs
+      input: {'price': 2.0, 'qty': -11}
+      expected: -22.0
+      got: -21.99
+      hint: if this change is intended, run `specguard diff --accept app.pricing.line_total --reason "..."`
+```
+
+That turned up both the unrequested change to `line_total` and a real bug in the new rounding
+(negative amounts). If the change is intended:
+
+```bash
+specguard diff --accept app.pricing.line_total --reason "line totals also round half-up now"
+```
+
+This records the change in `.specguard/accepted.json`, so it shows up in review.
+
+If a test was weakened instead:
+
+```
+ERROR tests/test_pricing.py::test_total [tamper] tolerance loosened: math.isclose(rel_tol=) 1e-09 -> 0.01
+ERROR tests/test_pricing.py::test_refund [tamper] test is now skipped or marked xfail
+```
+
+Approving a weakened test (`specguard tamper --accept ...`) needs a human at a terminal.
+
+### How the behaviour diff works
+
+- **Which files:** Python files changed since the base (default `HEAD`; uncommitted edits
+  included). Test files are left to the tamper check.
+- **Which functions:** public, top-level functions in those files. New functions are skipped, since
+  there's nothing to regress. Removed functions and changed signatures are reported as warnings.
+- **Inputs:** generated from type hints, or from a function's `@spec` strategies if it has one.
+  Functions without hints are listed as not compared.
+- **Running both versions:** each version runs in its own subprocess, the base version from a
+  clean export of the base commit. Writes outside a temp folder, deletes, subprocesses and
+  network calls are blocked. Functions that try them, or that return different results on repeat
+  calls, are skipped and listed. Results come back as plain JSON, never pickles.
+- **Comparing:** floats compare with a small tolerance, and `0` equals `0.0`. The report shows the
+  simplest input that differs.
+
+## Specs (optional)
+
+For functions whose rules are easy to get wrong (money, time, parsing, business rules), write a
+spec:
 
 ```python
 import math
@@ -66,12 +121,7 @@ Review and approve them. Only a person at a terminal can do this:
 specguard lock PRICE-001
 ```
 
-Then check:
-
-```bash
-specguard check          # human-readable
-specguard check --json   # for agents and tools
-```
+`specguard check` (included in `guard`) then checks every spec.
 
 If someone writes `qty >= 100` where the spec says "over 100", the check reports it like this:
 
@@ -81,7 +131,7 @@ If someone writes `qty >= 100` where the spec says "over 100", the check reports
  "input": {"qty": 100, "price": 1.0}, "got": 90.0, "shrunk": true, "location": "pricing.py:10"}
 ```
 
-## How it works
+### How spec checks work
 
 `specguard check` runs three independent checks on every spec:
 
@@ -137,15 +187,19 @@ If a case or the approver changes afterwards, the check fails. Drafts and missin
 `specguard init` sets up a project for agents:
 
 - **Rules:** a short block in `CLAUDE.md` and `AGENTS.md` (read by Claude Code, Cursor, Copilot,
-  Codex and others). It covers when to add a spec, how to write independent checks, the examples
-  file format, and never touching approved examples.
+  Codex and others). It covers running `specguard guard`, declaring intended behaviour changes,
+  never weakening tests, and, for specs, writing independent checks and never touching approved
+  examples.
 - **Claude Code hooks** (`--claude-code`):
   - edits to `specs/locked/` are blocked
-  - after each `.py` edit, `specguard check` runs and any problems go straight back to the agent
+  - after each `.py` edit, `specguard guard` runs and any problems go straight back to the agent
 - **pytest plugin:** turns itself on in any project with `[tool.specguard]`. Each spec becomes a
   test, and contracts are checked during your normal tests. Turn it off with `--no-specguard`.
-- **pre-commit** (`--precommit`) and **GitHub Actions** (`--ci`) are the backstop for every agent
-  and every person.
+- **pre-commit** (`--precommit`) and **GitHub Actions** (`--ci`) run `specguard guard` and are the
+  backstop for every agent and every person. The CI workflow compares a pull request with its base
+  branch.
+- **Code owners:** consider making `specs/locked/` and `.specguard/` owner-reviewed, since that's
+  where approvals and accepted changes live.
 
 `init` never overwrites your content. It edits marked blocks and merges settings, and running it
 again changes nothing.
@@ -167,11 +221,22 @@ and each is a feature here:
   instead of trusting them.
 - **One source for definition, several for validation.** The spec defines the behaviour. The
   fuzzer, the human-approved examples and the audit are separate checks against it.
+- **Protect what exists before specifying what's new.** Current models rarely get a single,
+  clearly specified function wrong, but they often change behaviour nobody asked about, and they
+  weaken tests that get in their way. Both can be checked against the last commit with no specs
+  at all.
 - **Intent can't be verified by machine.** The best you can do is shrink what a person must
   personally vouch for, from thousands of lines of code down to a short spec and a few examples.
 
 ## Limits
 
+- The behaviour diff compares public top-level functions only (not methods), and only functions
+  with type hints or a `@spec`. Generated inputs can miss a change that only shows up on rare
+  inputs. Treat a clean diff as evidence, not proof.
+- Side-effect blocking in the diff is a safety net against accidents, not a security sandbox. Run
+  untrusted code in a container.
+- The tamper check works structurally on test functions. It can't tell whether a changed expected
+  value is right, so those are warnings for a human, not errors.
 - The pre-edit hook covers Claude Code's edit tools. A shell command can still change a locked
   file, though the hash check then fails.
 - `specguard lock` refusing to run without a terminal is a speed bump, not real security. Review
@@ -184,8 +249,18 @@ and each is a feature here:
 
 ## The experiment
 
-`bench/` compares the same model on six small tasks, each scored by hidden tests the model never
-sees:
+`bench/change_bench.py` is the main experiment: change requests on existing modules, scored by
+hidden tests for both the requested change and the behaviour that must stay the same. Plain tests
+are compared against tests plus `specguard diff`. Early results (Haiku, 18 cells per condition):
+3/18 vs 0/18 cells with a regression, a promising direction but not yet significant. Details and
+caveats are in [bench/RESULTS.md](bench/RESULTS.md).
+
+```bash
+python bench/change_bench.py check-tasks       # validate the tasks (no model)
+```
+
+`bench/run.py` is the original experiment: new functions written from scratch, scored by hidden
+tests the model never sees:
 
 - **A:** plain pytest examples.
 - **B:** specguard, with the same examples locked and its JSON reports as feedback.
@@ -209,7 +284,9 @@ Ideas not built yet, in rough priority order (to be re-sorted by experiment resu
 - **Effect declarations:** no undeclared network, file or subprocess access.
 - **Assumption ledger:** record assumptions in code so a person can review them.
 - **Reference oracles:** compare a fast implementation against a slow, obviously correct one.
-- **Behaviour snapshots:** a table of inputs and outputs for a person to approve.
+- **Change-request benchmark:** measure whether the behaviour diff reduces regressions in agent
+  edits (in progress).
+- **Methods and classes** in the behaviour diff.
 - **Frozen regions:** flag edits to code an agent shouldn't touch.
 - **An MCP server.**
 

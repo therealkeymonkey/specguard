@@ -5,8 +5,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the behaviour diff needs the base commit
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e . specguard
-      - run: specguard check --json
+      - run: pip install -e . "specguard @ git+https://github.com/therealkeymonkey/specguard"
+      - name: specguard guard
+        run: |
+          if [ -n "${{ github.base_ref }}" ]; then BASE="origin/${{ github.base_ref }}"; else BASE="${{ github.event.before }}"; fi
+          git cat-file -e "$BASE^{commit}" 2>/dev/null || BASE="HEAD~1"
+          specguard guard --base "$BASE" --json

@@ -10,7 +10,8 @@ from typing import Any
 ERROR = "error"
 WARN = "warn"
 
-CHECK_KINDS = ("ensures", "prop", "exception", "flaky", "example", "lock", "degenerate", "setup")
+CHECK_KINDS = ("ensures", "prop", "exception", "flaky", "example", "lock", "degenerate", "setup",
+               "regression", "tamper")
 
 
 @dataclass
@@ -56,6 +57,8 @@ class Finding:
 class Report:
     findings: list[Finding] = field(default_factory=list)
     specs_checked: int = 0
+    label: str = "specs"  # what specs_checked counts
+    extra: dict[str, int] = field(default_factory=dict)  # other counts, e.g. from `guard`
 
     @property
     def errors(self) -> list[Finding]:
@@ -77,7 +80,8 @@ class Report:
         return {
             "tool": "specguard",
             "ok": self.ok,
-            "specs": self.specs_checked,
+            "specs": self.specs_checked if self.label == "specs" else 0,
+            "counts": {self.label: self.specs_checked, **self.extra},
             "errors": len(self.errors),
             "warnings": len(self.warnings),
             "findings": [f.to_dict() for f in self.findings],
@@ -99,7 +103,8 @@ class Report:
             if f.location:
                 lines.append(f"      at {f.location}")
         status = "ok" if self.ok else "FAILED"
-        lines.append(f"specguard: {status} - {self.specs_checked} specs, "
+        counts = ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in {self.label: self.specs_checked, **self.extra}.items())
+        lines.append(f"specguard: {status} - {counts}, "
                      f"{len(self.errors)} errors, {len(self.warnings)} warnings")
         return "\n".join(lines)
 
@@ -133,6 +138,7 @@ SCHEMA: dict[str, Any] = {
         "tool": {"const": "specguard"},
         "ok": {"type": "boolean"},
         "specs": {"type": "integer", "minimum": 0},
+        "counts": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
         "errors": {"type": "integer", "minimum": 0},
         "warnings": {"type": "integer", "minimum": 0},
         "findings": {

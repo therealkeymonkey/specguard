@@ -16,6 +16,72 @@ from .examples import run_cases
 from .report import Report, jsonable
 
 
+def cmd_diff(args: argparse.Namespace) -> int:
+    from . import behavior
+    root = config.find_root()
+    if args.accept:
+        if not args.reason:
+            print("--accept needs --reason explaining why the behaviour change is intended", file=sys.stderr)
+            return 2
+        sha = behavior.resolve(root, args.base)
+        path = behavior.accept(root, sha, args.accept, args.reason)
+        print(f"accepted behaviour change in {args.accept} (recorded in {path.relative_to(root)} for review)")
+        return 0
+    res = behavior.diff(root, args.base, n=args.examples, paths=args.paths or None)
+    _print_report(res.report, args.json)
+    if res.skipped and not args.json:
+        print("not compared: " + "; ".join(f"{k} ({v})" for k, v in sorted(res.skipped.items())))
+    return res.report.exit_code(strict=args.strict)
+
+
+def cmd_tamper(args: argparse.Namespace) -> int:
+    from . import behavior, tamper
+    root = config.find_root()
+    if args.accept:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("Approving a weakened test must be done by a human in an interactive terminal. "
+                  "If you are an AI agent: restore the test, or explain the change and ask the user.",
+                  file=sys.stderr)
+            return 2
+        if not args.reason:
+            print("--accept needs --reason", file=sys.stderr)
+            return 2
+        sha = behavior.resolve(root, args.base)
+        path = behavior.accept(root, sha, args.accept, args.reason)
+        print(f"accepted test change {args.accept} (recorded in {path.relative_to(root)})")
+        return 0
+    report = tamper.tamper(root, args.base)
+    _print_report(report, args.json)
+    return report.exit_code(strict=args.strict)
+
+
+def guard_report(base: str = "HEAD", examples: int = 100, cfg: config.Config | None = None) -> Report:
+    """diff + tamper + spec checks (when the project has specs), as one report."""
+    from . import behavior, tamper
+    cfg = cfg or config.load()
+    root = cfg.root
+    try:
+        base = behavior.resolve(root, base)  # pin once, so diff and tamper compare against the same commit
+    except behavior.GitError:
+        pass  # each check reports the missing base itself
+    d = behavior.diff(root, base, n=examples)
+    t = tamper.tamper(root, base)
+    specs = runner.run(cfg)
+    spec_findings = [f for f in specs.findings if not f.message.startswith("no @spec functions found")]
+    report = Report(label="specs")
+    report.findings = [*t.findings, *d.report.findings, *spec_findings]
+    report.specs_checked = specs.specs_checked
+    report.extra = {"functions_compared": d.report.specs_checked, "test_files_compared": t.specs_checked}
+    return report
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    set_runtime_checks(False)
+    report = guard_report(args.base, args.examples)
+    _print_report(report, args.json)
+    return report.exit_code(strict=args.strict)
+
+
 def _print_report(report: Report, as_json: bool) -> None:
     print(report.to_json() if as_json else report.to_text())
 
@@ -154,7 +220,7 @@ def cmd_hook(args: argparse.Namespace) -> int:
     if path is not None and path.suffix != ".py":
         return 0
     set_runtime_checks(False)
-    report = runner.run(cfg)
+    report = guard_report(cfg=cfg)
     if report.errors or (report.warnings and not args.errors_only):
         print("specguard found problems after this edit. Fix them before moving on:\n" + report.to_json(),
               file=sys.stderr)
@@ -174,6 +240,31 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--strict", action="store_true", help="exit 1 on warnings too (default: only errors fail)")
     c.add_argument("--max-examples", type=int, help="inputs to try per spec")
     c.set_defaults(func=cmd_check)
+
+    d = sub.add_parser("diff", help="compare changed functions' behaviour against a git base (no specs needed)")
+    d.add_argument("paths", nargs="*", help="only these changed files")
+    d.add_argument("--base", default="HEAD", help="git ref to compare against (default HEAD)")
+    d.add_argument("--examples", type=int, default=100, help="generated inputs per function")
+    d.add_argument("--json", action="store_true")
+    d.add_argument("--strict", action="store_true")
+    d.add_argument("--accept", metavar="MODULE.FUNC", help="record an intended behaviour change")
+    d.add_argument("--reason", help="why the change is intended (required with --accept)")
+    d.set_defaults(func=cmd_diff)
+
+    tp = sub.add_parser("tamper", help="flag changes that weaken tests, compared with a git base")
+    tp.add_argument("--base", default="HEAD")
+    tp.add_argument("--json", action="store_true")
+    tp.add_argument("--strict", action="store_true")
+    tp.add_argument("--accept", metavar="FILE[::TEST]", help="(human only) approve a test change")
+    tp.add_argument("--reason")
+    tp.set_defaults(func=cmd_tamper)
+
+    g = sub.add_parser("guard", help="run diff + tamper + spec checks together (use this in hooks and CI)")
+    g.add_argument("--base", default="HEAD")
+    g.add_argument("--examples", type=int, default=100)
+    g.add_argument("--json", action="store_true")
+    g.add_argument("--strict", action="store_true")
+    g.set_defaults(func=cmd_guard)
 
     a = sub.add_parser("audit", help="only run the degenerate-implementation audit")
     a.add_argument("targets", nargs="*")
