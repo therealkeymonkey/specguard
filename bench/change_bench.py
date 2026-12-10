@@ -16,6 +16,10 @@ separately. Same relay workflow as manual.py:
     python bench/change_bench.py report DIR
     python bench/change_bench.py check-tasks          # validate tasks (no model)
 
+Concurrency: the driver assumes a single writer. `state.json` is read, changed and rewritten
+without a lock, so run `next`/`submit` from one process at a time (the relay does this). Running
+two `submit` commands at once can lose one cell's update.
+
 WARNING: this runs code written by a model on your machine. Use a container or a throwaway VM.
 """
 

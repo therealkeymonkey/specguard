@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import itertools
 import json
 import math
 import os
@@ -49,10 +50,17 @@ def install_sandbox(tmp: str) -> None:
                       (isinstance(flags, int) and flags & write_flags)
             if writing and path is not None and not isinstance(path, int) and not inside(path):
                 raise Blocked(f"write to {path}")
-        elif event in ("os.remove", "os.rmdir", "os.rename", "os.replace", "shutil.rmtree",
-                       "shutil.move", "os.mkdir", "os.chmod", "os.truncate"):
-            if not args or not inside(args[0]):
+        elif event in ("os.remove", "os.rmdir", "shutil.rmtree", "os.mkdir", "os.chmod", "os.chown",
+                       "os.truncate", "os.utime", "os.setxattr", "os.removexattr", "os.chflags"):
+            if not args or isinstance(args[0], int) or not inside(args[0]):
                 raise Blocked(f"{event} {args[0] if args else ''}")
+        elif event in ("os.rename", "os.replace", "shutil.move", "shutil.copyfile", "shutil.copytree",
+                       "os.link", "os.symlink"):
+            # every path involved must stay inside: a rename or link out of (or into) the temp dir
+            # could otherwise overwrite or expose files elsewhere
+            paths = [a for a in args[:2] if isinstance(a, (str, bytes, os.PathLike))]
+            if len(paths) < 2 or not all(inside(a) for a in paths):
+                raise Blocked(f"{event} {' -> '.join(map(str, args[:2]))}")
         elif event in ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn",
                        "os.fork", "os.forkpty", "pty.spawn"):
             raise Blocked(event)
@@ -102,12 +110,32 @@ def _alarm(signum: int, frame: Any) -> None:
     raise TimeoutError("call took too long")
 
 
+HAS_TIMER = hasattr(signal, "setitimer") and hasattr(signal, "SIGALRM")  # not on Windows
+
+
+def invoke(fn: Callable[..., Any], args: dict[str, Any]) -> Any:
+    """Call with positional-only parameters passed positionally; consume generators."""
+    pos, kw = [], {}
+    for p in inspect.signature(fn).parameters.values():
+        if p.name not in args:
+            continue
+        if p.kind is p.POSITIONAL_ONLY:
+            pos.append(args[p.name])
+        else:
+            kw[p.name] = args[p.name]
+    result = fn(*pos, **kw)
+    if inspect.isgenerator(result):
+        result = {"<generator items>": list(itertools.islice(result, 1000))}
+    return result
+
+
 def call(fn: Callable[..., Any], args: dict[str, Any]) -> dict[str, Any]:
-    signal.signal(signal.SIGALRM, _alarm)
-    signal.setitimer(signal.ITIMER_REAL, CALL_TIMEOUT)
+    if HAS_TIMER:
+        signal.signal(signal.SIGALRM, _alarm)
+        signal.setitimer(signal.ITIMER_REAL, CALL_TIMEOUT)
     passed = copy.deepcopy(args)
     try:
-        out: dict[str, Any] = {"ok": canon(fn(**passed))}
+        out: dict[str, Any] = {"ok": canon(invoke(fn, passed))}
         after = canon(passed)
         if after != canon(args):
             out["mutated"] = after  # the function changed its arguments in place
@@ -121,7 +149,8 @@ def call(fn: Callable[..., Any], args: dict[str, Any]) -> dict[str, Any]:
     except Exception as e:
         return {"raise": type(e).__name__}
     finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        if HAS_TIMER:
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def public_functions(mod: Any) -> dict[str, Callable[..., Any]]:
@@ -138,6 +167,15 @@ def public_functions(mod: Any) -> dict[str, Callable[..., Any]]:
 def params(fn: Callable[..., Any]) -> list[str]:
     return [p.name for p in inspect.signature(fn).parameters.values()
             if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
+
+
+def signature_key(fn: Callable[..., Any]) -> list[list[str]]:
+    """Parameter names, kinds and defaults (not annotations): what callers depend on."""
+    out = []
+    for p in inspect.signature(fn).parameters.values():
+        default = "" if p.default is p.empty else repr(p.default)[:80]
+        out.append([p.name, p.kind.name, default])
+    return out
 
 
 # ------------------------------------------------------------------ seed mutations
@@ -182,7 +220,8 @@ def _mutations(v: Any, literals: list[Any], depth: int = 0) -> list[Any]:
         return []
     if isinstance(v, (list, tuple)):
         kind = type(v)
-        out = [kind(), kind(v[:1]), kind(v[::-1]), kind(list(v) + list(v[:1]))]
+        # tuples keep their length (they're often fixed-size, e.g. tuple[int, float]); lists may change
+        out = [kind(v[::-1])] if kind is tuple else [kind(), kind(v[:1]), kind(v[::-1]), kind(list(v) + list(v[:1]))]
         for i, item in enumerate(v[:3]):
             for m in _mutations(item, literals, depth + 1)[:6]:
                 out.append(kind(list(v[:i]) + [m] + list(v[i + 1:])))
@@ -307,7 +346,11 @@ def main() -> int:
                 seeds = pickle.load(f)
         inputs_by_fn: dict[str, list[dict[str, Any]]] = {}
         for name, fn in public_functions(mod).items():
-            info: dict[str, Any] = {"params": params(fn)}
+            info: dict[str, Any] = {"params": params(fn), "signature": signature_key(fn)}
+            if inspect.iscoroutinefunction(fn) or inspect.isasyncgenfunction(fn):
+                info.update(status="skipped", reason="async functions are not compared yet")
+                resp["functions"][name] = info
+                continue
             try:
                 inputs = sample_inputs(fn, raw_wrappers[name], req["n"], seeds.get("calls", {}).get(name),
                                        seeds.get("literals"))
@@ -340,7 +383,7 @@ def main() -> int:
             if fn is None:
                 resp["functions"][name] = {"status": "missing"}
                 continue
-            resp["functions"][name] = {"status": "ok", "params": params(fn),
+            resp["functions"][name] = {"status": "ok", "params": params(fn), "signature": signature_key(fn),
                                        "outputs": [call(fn, a) for a in inputs]}
     open(sys.argv[2], "w").write(json.dumps(resp))
     return 0

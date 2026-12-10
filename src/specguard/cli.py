@@ -60,13 +60,18 @@ def guard_report(base: str = "HEAD", examples: int = 100, cfg: config.Config | N
     from . import behavior, tamper
     cfg = cfg or config.load()
     root = cfg.root
-    report = Report(label="checks")
+    try:
+        base = behavior.resolve(root, base)  # pin once, so diff and tamper compare against the same commit
+    except behavior.GitError:
+        pass  # each check reports the missing base itself
     d = behavior.diff(root, base, n=examples)
     t = tamper.tamper(root, base)
     specs = runner.run(cfg)
     spec_findings = [f for f in specs.findings if not f.message.startswith("no @spec functions found")]
+    report = Report(label="specs")
     report.findings = [*t.findings, *d.report.findings, *spec_findings]
-    report.specs_checked = d.report.specs_checked + t.specs_checked + specs.specs_checked
+    report.specs_checked = specs.specs_checked
+    report.extra = {"functions_compared": d.report.specs_checked, "test_files_compared": t.specs_checked}
     return report
 
 

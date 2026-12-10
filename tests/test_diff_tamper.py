@@ -90,6 +90,7 @@ def test_diff_unchanged_and_tests_ignored(repo):
     repo.write("tests/test_m.py", "def test_x():\n    assert 2 == 2\n")
     res = behavior.diff(repo, n=30)
     assert not [f for f in res.report.findings if f.level == "error"]
+    assert "m.label" in res.compared and "m.line_total" in res.compared  # really compared, not skipped
     assert all(not q.startswith("tests") for q in res.compared)
 
 
@@ -202,8 +203,18 @@ def reserve(stock: dict[str, int], sku: str, qty: int) -> dict[str, int]:
 ''')
     [f] = [f for f in behavior.diff(repo, n=20).report.findings if f.check == "regression"]
     assert f.level == "error"
-    text = f"{f.message} {f.got} {f.hint}"
-    assert "arguments_after_call" in text or "pre-" in text.lower()
+    text = f"{f.message} {f.got} {f.hint}".lower()
+    assert "pre-" in text  # the narrow lowercase-prefix change is found via seeded literals
+
+
+def test_diff_detects_in_place_mutation_alone(repo):
+    repo.write("inv.py", "def take(stock: dict[str, int], sku: str) -> dict[str, int]:\n"
+                         "    return {**stock, sku: stock.get(sku, 0) - 1}\n")
+    repo.commit()
+    repo.write("inv.py", "def take(stock: dict[str, int], sku: str) -> dict[str, int]:\n"
+                         "    stock[sku] = stock.get(sku, 0) - 1\n    return stock\n")
+    [f] = [f for f in behavior.diff(repo, n=30).report.findings if f.check == "regression"]
+    assert f.level == "error" and "modifies its arguments in place" in f.message
 
 
 def test_seed_extraction():
@@ -236,3 +247,137 @@ def unique(text: str, existing: list[str]) -> str:
     findings = {f.spec: f for f in behavior.diff(repo, n=40).report.findings if f.check == "regression"}
     assert findings["slugs.slugify"].level == "warn"
     assert findings["slugs.unique"].level == "warn" and "calls slugify" in findings["slugs.unique"].message
+
+
+def _skips(res):
+    return {f.spec: f.message for f in res.report.findings if f.check == "setup"}
+
+
+def test_sandbox_blocks_rename_out_and_hard_links(repo):
+    code = '''
+import os
+def move_out(name: str) -> None:
+    open("scratch.txt", "w").write("x")
+    os.replace("scratch.txt", "/tmp/specguard-escape-test.txt")
+def link_in(name: str) -> None:
+    os.link("/etc/hostname", "linked.txt")
+    open("linked.txt", "w").write("x")
+'''
+    repo.write("m.py", code)
+    repo.commit()
+    repo.write("m.py", code + "\n# touched\n")
+    res = behavior.diff(repo, n=10)
+    assert "side effects" in res.skipped["m.move_out"] and "side effects" in res.skipped["m.link_in"]
+    assert not Path("/tmp/specguard-escape-test.txt").exists()
+    assert "not compared" in _skips(res)["m.move_out"]  # visible in JSON/guard, not only in text
+
+
+def test_worker_environment_has_no_secrets(repo, monkeypatch):
+    monkeypatch.setenv("SECRET_TOKEN_SG", "hunter2")
+    repo.write("m.py", 'import os\ndef leak(x: int) -> str:\n    return os.environ.get("SECRET_TOKEN_SG", "none")\n')
+    repo.commit()
+    repo.write("m.py", 'import os\ndef leak(x: int) -> str:\n    return os.environ.get("SECRET_TOKEN_SG", "none") + "!"\n')
+    res = behavior.diff(repo, n=5)
+    text = res.report.to_json()
+    assert "regression" in text and "hunter2" not in text and "none!" in text
+
+
+def test_positional_only_generators_async_and_defaults(repo):
+    repo.write("m.py", '''
+def pos(x: int, /) -> int:
+    return x
+def gen(n: int):
+    for i in range(min(n, 5)):
+        yield i
+async def coro(x: int) -> int:
+    return x
+def scale(x: int, factor: int = 2) -> int:
+    return x * 2
+''')
+    repo.commit()
+    repo.write("m.py", '''
+def pos(x: int, /) -> int:
+    return x + 1
+def gen(n: int):
+    for i in range(min(n, 5)):
+        yield i * 2
+async def coro(x: int) -> int:
+    return x + 1
+def scale(x: int, factor: int = 3) -> int:
+    return x * 2
+''')
+    res = behavior.diff(repo, n=20)
+    errors = {f.spec for f in res.report.findings if f.level == "error"}
+    assert {"m.pos", "m.gen"} <= errors
+    assert "async" in res.skipped["m.coro"]
+    assert any(f.spec == "m.scale" and "default values" in f.message for f in res.report.findings)
+
+
+def test_deleted_and_renamed_modules(repo):
+    repo.write("old_name.py", "def f(x: int) -> int:\n    return x\n")
+    repo.write("gone.py", "def g(x: int) -> int:\n    return x\ndef _private(): pass\n")
+    repo.commit()
+    git(repo, "mv", "old_name.py", "new_name.py")
+    repo.write("new_name.py", "def f(x: int) -> int:\n    return x + 1\n")
+    (repo / "gone.py").unlink()
+    msgs = {(f.spec, f.level): f.message for f in behavior.diff(repo, n=10).report.findings}
+    assert "public functions are gone (g)" in msgs[("gone", "warn")]
+    assert "renamed from old_name" in msgs[("new_name", "warn")]
+    assert ("new_name.f", "error") in msgs  # the renamed module's behaviour is still compared
+
+
+def test_call_without_timer_support(monkeypatch):
+    from specguard import _diff_worker as w
+    monkeypatch.setattr(w, "HAS_TIMER", False)
+    assert w.call(lambda x: x * 2, {"x": 3}) == {"ok": 6}
+
+
+def test_accept_keeps_every_entry(repo):
+    repo.write("m.py", "def f(x: int) -> int:\n    return x\n")
+    repo.commit()
+    sha = behavior.resolve(repo, "HEAD")
+    for name in ("m.a", "m.b", "m.c"):
+        behavior.accept(repo, sha, name, "r")
+    assert set(behavior.load_accepted(repo, sha)) == {"m.a", "m.b", "m.c"}
+    assert not (repo / ".specguard" / "accepted.json.tmp").exists()
+
+
+def test_guard_json_counts(repo, capsys):
+    import json as _json
+    repo.write("m.py", BASE)
+    repo.commit()
+    repo.write("m.py", BASE.replace("name.strip().title()", "name.title()"))
+    cli.main(["guard", "--json", "--examples", "20"])
+    out = _json.loads(capsys.readouterr().out)
+    assert out["specs"] == 0 and out["counts"]["functions_compared"] >= 1
+    assert "test_files_compared" in out["counts"]
+
+
+@pytest.mark.parametrize("old,new,expect", [
+    ("def test_a():\n    assert math.isclose(f(1), 2.0)\n",
+     "def test_a():\n    assert math.isclose(f(1), 2.0, abs_tol=0.5)\n", "tolerance added"),
+    ("@pytest.mark.parametrize('x,y', [(1, 2), (2, 4), (3, 6)])\ndef test_p(x, y):\n    assert f(x) == y\n",
+     "@pytest.mark.parametrize('x,y', [(1, 2)])\ndef test_p(x, y):\n    assert f(x) == y\n", "fewer parametrized cases"),
+    ("def test_t():\n    assert f(1) == 2\n", "def test_t():\n    assert f(1) == 2\n    assert 1 == 1\n", "can never fail"),
+    ("def test_t():\n    assert f(1) == 2\n", "def test_t():\n    assert f(1) == f(1)\n", "can never fail"),
+    ("def test_e():\n    assert f(1) == 2\n",
+     "def test_e():\n    try:\n        assert f(1) == 2\n    except (ValueError, Exception):\n        pass\n", "broad"),
+    ("def test_s():\n    assert f(1) == 2\n",
+     "pytestmark: list = [pytest.mark.skip]\ndef test_s():\n    assert f(1) == 2\n", "skipped"),
+    ("def test_s():\n    assert f(1) == 2\n",
+     "@pytest.fixture(autouse=True)\ndef _setup():\n    pytest.skip('later')\ndef test_s():\n    assert f(1) == 2\n",
+     "skipped"),
+    ("class TestK:\n    def test_k(self):\n        assert f(1) == 2\n",
+     "class TestK:\n    def setup_method(self):\n        pytest.skip('x')\n    def test_k(self):\n        assert f(1) == 2\n",
+     "skipped"),
+])
+def test_tamper_review_cases(old, new, expect):
+    msgs = [f.message for f in compare_file("t.py", old, new) if f.level == "error"]
+    assert any(expect in m for m in msgs), msgs
+
+
+def test_tamper_no_false_alarms_for_strengthened_tests():
+    old = "@pytest.mark.parametrize('x', [1, 2])\ndef test_p(x):\n    assert f(x) > 0\n"
+    new = ("@pytest.mark.parametrize('x', [1, 2, 3])\ndef test_p(x):\n    assert f(x) > 0\n    assert f(x) < 100\n"
+           "\n@pytest.fixture(autouse=True)\ndef _env(monkeypatch):\n    monkeypatch.setenv('A', '1')\n")
+    assert compare_file("t.py", old, new) == []

@@ -39,6 +39,7 @@ class TestInfo:
     broad_excepts: int
     tolerances: list[tuple[str, float]]
     asserts: list[str]  # ast.dump of each assert, in order
+    cases: int = 0      # parametrize cases (product across decorators), 0 if none
 
 
 def _name(node: ast.AST) -> str:
@@ -56,6 +57,61 @@ def _is_skip(node: ast.AST) -> bool:
     return "skip" in n or "xfail" in n or "expectedfailure" in n
 
 
+BROAD = ("Exception", "BaseException")
+TAUTOLOGY_OPS = (ast.Eq, ast.Is, ast.LtE, ast.GtE)
+
+
+def _is_broad(handler_type: ast.AST | None) -> bool:
+    if handler_type is None:
+        return True
+    if isinstance(handler_type, ast.Tuple):
+        return any(_name(e) in BROAD for e in handler_type.elts)
+    return _name(handler_type) in BROAD
+
+
+def _is_trivial(t: ast.AST) -> bool:
+    """Asserts that can't fail: truthy constants, `x == x`, comparisons of two constants, `not False`."""
+    if isinstance(t, ast.Constant):
+        return bool(t.value) and t.value is not Ellipsis
+    if isinstance(t, ast.UnaryOp) and isinstance(t.op, ast.Not) and isinstance(t.operand, ast.Constant):
+        return not t.operand.value
+    if isinstance(t, ast.Compare) and len(t.ops) == 1:
+        left, right = t.left, t.comparators[0]
+        if isinstance(left, ast.Constant) and isinstance(right, ast.Constant):
+            return True  # constant-vs-constant never tests the code
+        if isinstance(t.ops[0], TAUTOLOGY_OPS) and ast.dump(left) == ast.dump(right):
+            return True
+    return False
+
+
+def _param_cases(decorators: list[ast.expr]) -> int:
+    total = 0
+    for d in decorators:
+        if isinstance(d, ast.Call) and _name(d.func).endswith("parametrize") and len(d.args) >= 2:
+            values = d.args[1]
+            count = len(values.elts) if isinstance(values, (ast.List, ast.Tuple, ast.Set)) else 1
+            total = count if total == 0 else total * count
+    return total
+
+
+def _skips_inside(fn: ast.AST) -> int:
+    return sum(1 for node in ast.walk(fn) if isinstance(node, ast.Call)
+               and (_name(node.func) in ("pytest.skip", "pytest.xfail", "skip", "xfail")
+                    or _name(node.func).endswith(".skipTest")))
+
+
+def _is_autouse_fixture(fn: ast.AST) -> bool:
+    for d in getattr(fn, "decorator_list", []):
+        if isinstance(d, ast.Call) and _name(d.func).endswith("fixture"):
+            if any(k.arg == "autouse" and isinstance(k.value, ast.Constant) and k.value.value for k in d.keywords):
+                return True
+    return False
+
+
+SKIP_HOOKS = ("pytest_collection_modifyitems", "pytest_runtest_setup", "pytest_runtest_call", "setup_module",
+              "setUpModule", "setup_method", "setUp", "setup_class", "setUpClass")
+
+
 def _info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> TestInfo:
     checks = skips = trivial = broad = 0
     tolerances: list[tuple[str, float]] = []
@@ -67,8 +123,7 @@ def _info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> TestInfo:
         if isinstance(node, ast.Assert):
             checks += 1
             asserts.append(ast.dump(node.test))
-            t = node.test
-            if isinstance(t, ast.Constant) and t.value and not isinstance(t.value, type(Ellipsis)):
+            if _is_trivial(node.test):
                 trivial += 1
         elif isinstance(node, ast.Call):
             n = _name(node.func)
@@ -81,17 +136,33 @@ def _info(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> TestInfo:
                         and isinstance(kw.value.value, (int, float)):
                     tolerances.append((f"{n}({kw.arg}=)", float(kw.value.value)))
         elif isinstance(node, ast.ExceptHandler):
-            if node.type is None or _name(node.type) in ("Exception", "BaseException"):
+            if _is_broad(node.type):
                 broad += 1
-    return TestInfo(fn, checks, skips, trivial, broad, tolerances, asserts)
+    return TestInfo(fn, checks, skips, trivial, broad, tolerances, asserts, _param_cases(fn.decorator_list))
 
 
 def collect_tests(source: str) -> dict[str, TestInfo]:
     """Map 'test_x' or 'TestClass::test_x' to info; module-level skip markers count for every test."""
     tree = ast.parse(source)
-    module_skips = sum(1 for node in tree.body if isinstance(node, ast.Assign)
-                       and any(getattr(t, "id", "") == "pytestmark" for t in node.targets)
-                       and "skip" in ast.dump(node.value).lower())
+
+    def pytestmark_skips(body: list[ast.stmt]) -> int:
+        n = 0
+        for node in body:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+            value = getattr(node, "value", None)
+            if value is not None and any(getattr(t, "id", "") == "pytestmark" for t in targets):
+                dump = ast.dump(value).lower()
+                n += dump.count("skip") + dump.count("xfail")
+        return n
+
+    def setup_skips(body: list[ast.stmt]) -> int:
+        """Skips hidden in autouse fixtures, setup functions and collection hooks."""
+        return sum(_skips_inside(node) + (1 if node.name == "pytest_collection_modifyitems"
+                                          and "skip" in ast.dump(node).lower() and not _skips_inside(node) else 0)
+                   for node in body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and (_is_autouse_fixture(node) or node.name in SKIP_HOOKS))
+
+    module_skips = pytestmark_skips(tree.body) + setup_skips(tree.body)
     out: dict[str, TestInfo] = {}
 
     def add(fn: Any, prefix: str = "", extra_skips: int = 0) -> None:
@@ -103,7 +174,8 @@ def collect_tests(source: str) -> dict[str, TestInfo]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
             add(node)
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            class_skips = sum(1 for d in node.decorator_list if _is_skip(d))
+            class_skips = (sum(1 for d in node.decorator_list if _is_skip(d)) + pytestmark_skips(node.body)
+                           + setup_skips(node.body))
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test"):
                     add(item, f"{node.name}::", class_skips)
@@ -137,6 +209,8 @@ def compare_file(path: str, old_src: str, new_src: str | None) -> list[Finding]:
             continue
         if n.checks < o.checks:
             out.append(Finding(ERROR, key, "tamper", f"fewer checks than before ({o.checks} -> {n.checks})"))
+        if o.cases and n.cases < o.cases:
+            out.append(Finding(ERROR, key, "tamper", f"fewer parametrized cases ({o.cases} -> {n.cases})"))
         if n.skips > o.skips:
             out.append(Finding(ERROR, key, "tamper", "test is now skipped or marked xfail"))
         if n.trivial > o.trivial:
@@ -144,6 +218,13 @@ def compare_file(path: str, old_src: str, new_src: str | None) -> list[Finding]:
         if n.broad_excepts > o.broad_excepts:
             out.append(Finding(ERROR, key, "tamper", "added a bare or broad `except` that can swallow failures"))
         loosened = False
+        from collections import Counter
+        added = Counter(lbl for lbl, _ in n.tolerances) - Counter(lbl for lbl, _ in o.tolerances)
+        for label in sorted(added):
+            kw = label.rsplit("(", 1)[1].rstrip("=)")
+            if kw in LOOSER_IF_BIGGER:  # a tolerance where there was none can only loosen the check
+                out.append(Finding(ERROR, key, "tamper", f"tolerance added: {label}"))
+                loosened = True
         for (label, before), (label2, after) in zip(o.tolerances, n.tolerances):
             if label != label2:
                 continue

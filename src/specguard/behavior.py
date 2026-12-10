@@ -29,6 +29,8 @@ from .report import ERROR, WARN, Finding, Report
 from .seeds import module_literals, test_call_seeds
 
 ACCEPT_FILE = ".specguard/accepted.json"
+ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PYTHONPATH", "PYTHONHASHSEED", "VIRTUAL_ENV",
+             "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
 
 
 class GitError(RuntimeError):
@@ -53,10 +55,34 @@ def is_test_file(path: str) -> bool:
             or any(p in ("tests", "test") for p in parts[:-1]))
 
 
-def changed_modules(root: Path, base: str) -> list[str]:
-    """Paths of .py files (not tests) that exist in base and now, and differ."""
-    out = _git(root, "diff", "--name-only", "--diff-filter=M", base, "--", "*.py")
-    return [p for p in out.splitlines() if p and not is_test_file(p) and (root / p).exists()]
+@dataclass
+class Change:
+    status: str  # "M" modified, "R" renamed (and maybe modified), "D" deleted
+    old: str     # path in the base commit
+    new: str     # path now ("" when deleted)
+
+
+def changed_modules(root: Path, base: str) -> list[Change]:
+    """Non-test .py files that were modified, renamed or deleted since base."""
+    out = _git(root, "diff", "--name-status", "-M", base, "--", "*.py")
+    changes = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        status = parts[0][:1]
+        if status == "M" and len(parts) == 2:
+            ch = Change("M", parts[1], parts[1])
+        elif status == "R" and len(parts) == 3:
+            ch = Change("R", parts[1], parts[2])
+        elif status == "D" and len(parts) == 2:
+            ch = Change("D", parts[1], "")
+        else:
+            continue  # added files have nothing to regress
+        if is_test_file(ch.old) or (ch.new and is_test_file(ch.new)):
+            continue
+        if ch.new and not (root / ch.new).exists():
+            continue
+        changes.append(ch)
+    return changes
 
 
 def module_name(rel: str) -> tuple[str, str]:
@@ -82,8 +108,10 @@ def extract_tree(root: Path, base: str, dest: Path) -> None:
 def _worker(req: dict[str, Any], tmp: Path, timeout: int) -> dict[str, Any]:
     req_path, resp_path = tmp / f"req-{req['op']}.json", tmp / f"resp-{req['op']}.json"
     req_path.write_text(json.dumps(req))
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "GITHUB_TOKEN", "ANTHROPIC_"))}
-    env.update(HOME=str(tmp), TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE="1", SPECGUARD_RUNTIME="0")
+    # allowlist, not blocklist: code under test never sees tokens or secrets from the environment
+    env = {k: os.environ[k] for k in ENV_ALLOW if k in os.environ}
+    env.update(HOME=str(tmp), TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp), PYTHONDONTWRITEBYTECODE="1",
+               SPECGUARD_RUNTIME="0")
     try:
         r = subprocess.run([sys.executable, "-m", "specguard._diff_worker", str(req_path), str(resp_path)],
                            cwd=tmp, capture_output=True, text=True, timeout=timeout, env=env)
@@ -219,11 +247,20 @@ def load_accepted(root: Path, base_sha: str) -> dict[str, str]:
 
 
 def accept(root: Path, base_sha: str, name: str, reason: str) -> Path:
+    """Record an accepted change. Locked against concurrent writers and written atomically."""
     path = root / ACCEPT_FILE
-    data = {"base": base_sha, "accepted": load_accepted(root, base_sha)}
-    data["accepted"][name] = reason
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    with open(path.parent / ".lock", "w") as lock:
+        try:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except ImportError:  # Windows: no flock; single writer assumed
+            pass
+        data = {"base": base_sha, "accepted": load_accepted(root, base_sha)}
+        data["accepted"][name] = reason
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n")
+        os.replace(tmp, path)
     return path
 
 
@@ -238,6 +275,7 @@ class DiffResult:
 
 def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | None = None,
          timeout: int = 300) -> DiffResult:
+    """`base` may be any git ref; pass a resolved commit SHA to pin it (as `guard` does)."""
     res = DiffResult()
     res.report.label = "functions compared"
     try:
@@ -253,8 +291,19 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
         return res
     if paths:
         wanted = {str(Path(p)) for p in paths}
-        files = [f for f in files if f in wanted]
+        files = [f for f in files if f.new in wanted or f.old in wanted]
     accepted = load_accepted(root, base_sha)
+    for ch in [f for f in files if f.status == "D"]:
+        try:
+            names = sorted(n_ for n_ in _top_level_names(_git(root, "show", f"{base_sha}:{ch.old}"))
+                           if not n_.startswith("_"))
+        except GitError:
+            names = []
+        if names:
+            res.report.findings.append(Finding(
+                WARN, module_name(ch.old)[0], "regression",
+                f"module deleted; its public functions are gone ({', '.join(names)}); callers may break"))
+    files = [f for f in files if f.status != "D"]
     if not files:
         return res
 
@@ -263,17 +312,23 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
         base_tree = tmp / "base"
         base_tree.mkdir()
         extract_tree(root, base_sha, base_tree)
-        for rel in files:
+        for ch in files:
+            rel = ch.new
             mod, prefix = module_name(rel)
-            work = tmp / mod.replace(".", "_")
+            old_mod, old_prefix = module_name(ch.old)
+            work = tmp / f"{mod.replace('.', '_')}_{len(list(tmp.iterdir()))}"
             work.mkdir()
             cur_paths = [str(root / prefix) if prefix else str(root)]
-            base_paths = [str(base_tree / prefix) if prefix else str(base_tree)]
+            base_paths = [str(base_tree / old_prefix) if old_prefix else str(base_tree)]
             cur_src = (root / rel).read_text(errors="ignore")
             try:
-                base_src = _git(root, "show", f"{base_sha}:{rel}")
+                base_src = _git(root, "show", f"{base_sha}:{ch.old}")
             except GitError:
                 base_src = ""
+            if ch.status == "R":
+                res.report.findings.append(Finding(
+                    WARN, mod, "regression",
+                    f"module renamed from {old_mod}; imports of the old name will break"))
             seeds = {"literals": module_literals(base_src, cur_src),
                      "calls": test_call_seeds(root, _top_level_names(cur_src))}
             (work / "seeds.pkl").write_bytes(pickle.dumps(seeds))
@@ -284,7 +339,7 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
                 res.report.findings.append(Finding(ERROR, mod, "setup",
                                                    f"could not import current version: {sample['import_error']}"))
                 continue
-            replay = _worker({"op": "replay", "module": mod, "paths": base_paths, "tmp": str(work),
+            replay = _worker({"op": "replay", "module": old_mod, "paths": base_paths, "tmp": str(work),
                               "inputs_file": str(work / "inputs.pkl")}, work, timeout)
             if replay.get("import_error"):
                 res.report.findings.append(Finding(WARN, mod, "setup",
@@ -306,7 +361,10 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
             for name, cur in sample["functions"].items():
                 qual = f"{mod}.{name}"
                 if cur["status"] != "ok":
-                    res.skipped[qual] = cur.get("reason", "skipped")
+                    reason = cur.get("reason", "skipped")
+                    res.skipped[qual] = reason
+                    # reported, so JSON and guard output never look clean when a function wasn't checked
+                    res.report.findings.append(Finding(WARN, qual, "setup", f"not compared: {reason}"))
                     continue
                 old = replay["functions"].get(name, {"status": "missing"})
                 if old["status"] == "missing":
@@ -317,6 +375,11 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
                         f"signature changed from ({', '.join(old['params'])}) to ({', '.join(cur['params'])}); "
                         "callers may break"))
                     continue
+                if old.get("signature") and cur.get("signature") and old["signature"] != cur["signature"]:
+                    res.report.findings.append(Finding(
+                        WARN, qual, "regression",
+                        "signature changed (parameter kinds or default values); callers relying on the old "
+                        "defaults or calling style may break"))
                 res.compared.append(qual)
                 diffs = [i for i, (a, b) in enumerate(zip(old["outputs"], cur["outputs"]))
                          if not _same_outcome(a, b)]
