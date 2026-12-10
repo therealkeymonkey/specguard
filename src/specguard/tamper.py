@@ -13,7 +13,7 @@ by text), and reports:
 
 Legitimate changes are accepted explicitly so a reviewer sees them:
 
-    specguard tamper --accept tests/test_pricing.py::test_total --reason "spec changed in #42"
+    specguard approve test tests/test_pricing.py::test_total --reason "spec changed in #42"
 """
 
 from __future__ import annotations
@@ -280,7 +280,7 @@ def tamper(root: Path, base: str = "HEAD") -> Report:
                 f.level, f.message = WARN, f"{f.message} (accepted: {reason})"
             elif f.level == ERROR:
                 f.hint = ("restore the check, or if the change is genuinely right, ask a human to approve it with "
-                          f"`specguard tamper --accept {f.spec} --reason \"...\"`")
+                          f"`specguard approve test {f.spec} --reason \"...\"`")
             report.findings.append(f)
     report.specs_checked = files
     return report

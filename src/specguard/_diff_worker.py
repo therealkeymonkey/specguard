@@ -66,6 +66,9 @@ def install_sandbox(tmp: str) -> None:
             raise Blocked(event)
         elif event in ("socket.connect", "socket.bind", "socket.sendto", "socket.getaddrinfo"):
             raise Blocked(event)
+        elif event == "sys.addaudithook":
+            # compared code installing its own audit hook could block the worker writing its results
+            raise Blocked(event)
 
     sys.addaudithook(hook)
 
@@ -146,7 +149,7 @@ def call(fn: Callable[..., Any], args: dict[str, Any]) -> dict[str, Any]:
         return {"timeout": True}
     except RecursionError:
         return {"raise": "RecursionError"}
-    except Exception as e:
+    except (Exception, SystemExit, KeyboardInterrupt, GeneratorExit) as e:  # sys.exit() in a CLI main()
         return {"raise": type(e).__name__}
     finally:
         if HAS_TIMER:
@@ -323,7 +326,11 @@ def sample_inputs(fn: Callable[..., Any], wrapper: Callable[..., Any], n: int,
 
 
 def main() -> int:
-    req = json.loads(open(sys.argv[1]).read())
+    req_path, resp_path = sys.argv[1], sys.argv[2]
+    # compared code must not see (or overwrite) the worker's own arguments, or wait on stdin
+    sys.argv = [sys.argv[0]]
+    sys.stdin = open(os.devnull)
+    req = json.loads(open(req_path).read())
     install_sandbox(req["tmp"])
     os.chdir(req["tmp"])
     for p in req["paths"]:
@@ -334,7 +341,7 @@ def main() -> int:
         mod = importlib.import_module(req["module"])
     except BaseException as e:  # noqa: BLE001 - report anything, including SystemExit
         resp["import_error"] = f"{type(e).__name__}: {e}"
-        open(sys.argv[2], "w").write(json.dumps(resp))
+        open(resp_path, "w").write(json.dumps(resp))
         return 0
 
     wanted = req.get("functions")
@@ -362,7 +369,9 @@ def main() -> int:
             second = [call(fn, a) for a in inputs]
             blocked = next((r["blocked"] for r in first if "blocked" in r), None)
             if blocked:
-                info.update(status="skipped", reason=f"has side effects ({blocked})")
+                # still replayed on the base version, so a side effect the base didn't have is reported
+                info.update(status="skipped", reason=f"has side effects ({blocked})", blocked=blocked)
+                inputs_by_fn[name] = inputs
             elif first != second:
                 info.update(status="skipped", reason="output is not deterministic")
             else:
@@ -385,7 +394,7 @@ def main() -> int:
                 continue
             resp["functions"][name] = {"status": "ok", "params": params(fn), "signature": signature_key(fn),
                                        "outputs": [call(fn, a) for a in inputs]}
-    open(sys.argv[2], "w").write(json.dumps(resp))
+    open(resp_path, "w").write(json.dumps(resp))
     return 0
 
 

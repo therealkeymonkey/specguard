@@ -7,7 +7,7 @@ if it has one); functions without enough type information are skipped and listed
 
 Intended changes are accepted explicitly, so a human sees them in review:
 
-    specguard diff --accept app.pricing.total --reason "invoices now round half-up"
+    specguard approve behavior app.pricing.total --reason "invoices now round half-up"
 """
 
 from __future__ import annotations
@@ -236,32 +236,37 @@ def _diverse(idx: list[int], inputs: list[Any]) -> list[int]:
 # ------------------------------------------------------------------ accepted changes
 
 def load_accepted(root: Path, base_sha: str) -> dict[str, str]:
-    path = root / ACCEPT_FILE
-    if not path.exists():
-        return {}
-    try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError:
-        return {}
-    return data.get("accepted", {}) if data.get("base") == base_sha else {}
+    """Trusted approvals (name -> reason). See approvals.py for signing and staleness rules."""
+    from . import approvals
+    return approvals.load(root, base_sha).trusted
 
 
-def accept(root: Path, base_sha: str, name: str, reason: str) -> Path:
-    """Record an accepted change. Locked against concurrent writers and written atomically."""
-    path = root / ACCEPT_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.parent / ".lock", "w") as lock:
-        try:
-            import fcntl
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        except ImportError:  # Windows: no flock; single writer assumed
-            pass
-        data = {"base": base_sha, "accepted": load_accepted(root, base_sha)}
-        data["accepted"][name] = reason
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n")
-        os.replace(tmp, path)
-    return path
+def accept(root: Path, base_sha: str, name: str, reason: str, *, kind: str | None = None,
+           key: str | None = None, signer: str | None = None) -> Path:
+    """Record an approval. Kept for compatibility; see approvals.record."""
+    from . import approvals
+    return approvals.record(root, base_sha, name, reason, kind=kind, key=key, signer=signer)
+
+
+def _runtime_capability(mod: str, name: str, blocked: str, accepted: dict[str, str]) -> Finding:
+    """The current version attempted a side effect (in the sandbox) that the base version never did."""
+    if blocked.startswith("write to"):
+        cat = "file write"
+    elif blocked.startswith(("os.remove", "os.rmdir", "shutil.rmtree", "os.truncate")):
+        cat = "file deletion"
+    elif blocked.startswith("socket"):
+        cat = "network"
+    elif blocked.startswith(("subprocess", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "pty")):
+        cat = "process"
+    else:
+        cat = "file system"
+    approval = f"{mod}:{name}:{cat}"
+    msg = f"at runtime, {name} now attempts {blocked}, which the base version never did ({cat})"
+    if approval in accepted:
+        return Finding(WARN, approval, "capability", f"{msg} (approved: {accepted[approval]})")
+    return Finding(ERROR, approval, "capability", msg,
+                   hint=("if the task didn't ask for this, remove it. If it is needed, say why and ask a human to run "
+                         f"`specguard approve capability {approval} --reason \"...\"`"))
 
 
 # ------------------------------------------------------------------ main entry
@@ -360,6 +365,11 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
                     WARN, f"{mod}.{gone}", "regression", "public function was removed; callers may break"))
             for name, cur in sample["functions"].items():
                 qual = f"{mod}.{name}"
+                if cur.get("blocked"):
+                    old = replay["functions"].get(name, {})
+                    if old.get("status") == "ok" and not any("blocked" in o for o in old.get("outputs", [])):
+                        res.report.findings.append(_runtime_capability(mod, name, cur["blocked"], accepted))
+                        continue
                 if cur["status"] != "ok":
                     reason = cur.get("reason", "skipped")
                     res.skipped[qual] = reason
@@ -408,7 +418,7 @@ def diff(root: Path, base: str = "HEAD", *, n: int = 100, paths: list[str] | Non
                     f = Finding(ERROR, qual, "regression",
                                 f"{what} on {len(diffs)}/{len(cur['outputs'])} generated inputs",
                                 hint=(("other examples: " + more + ". ") if more else "")
-                                + (f"If every one of these changes is intended, run `specguard diff --accept {qual} "
+                                + (f"If every one of these changes is intended, run `specguard approve behavior {qual} "
                                    f"--reason \"...\"` so a reviewer sees it; otherwise restore the old behaviour "
                                    f"for these inputs"))
                 f.with_values(input=show(cur["inputs"][i]), expected=_outcome(old["outputs"][i]),
